@@ -42,7 +42,7 @@ if [ -z "$EPOXY" ]; then EPOXY="$(ldconfig -p | awk '/libepoxy\.so\.0/ {print $N
 cp -L "$EPOXY" "$APPDIR/usr/bin/lib/"
 
 # Music libraries (libopenmpt, libgme and the codecs libopenmpt uses).
-for lib in libgme.so.0 libopenmpt.so.0 libmpg123.so.0 libogg.so.0 libvorbis.so.0 libvorbisfile.so.3; do
+for lib in libgme.so.0 libopenmpt.so.0 libopus.so.0 libmpg123.so.0 libogg.so.0 libvorbis.so.0 libvorbisfile.so.3; do
   path="$(ldconfig -p | awk -v l="$lib" '$1 == l && /x86-64/ {print $NF}' | head -1)"
   if [ -n "$path" ]; then cp -L "$path" "$APPDIR/usr/bin/lib/"; echo "Bundled $path"; else echo "Not found: $lib"; fi
   # Its license (Debian/Ubuntu: /usr/share/doc/<package>/copyright) goes with

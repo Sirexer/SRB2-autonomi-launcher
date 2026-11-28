@@ -23,13 +23,14 @@ other downloads and files you open; an add-on does not have to be queued.
 
 ## Formats
 
-OGG Vorbis, MP3, FLAC, WAV, MIDI and Doom MUS, tracker modules MOD/XM/IT/S3M
-(libopenmpt) and console music SPC, VGM/VGZ, NSF, GBS, GYM, HES, KSS, SAP, AY
-(libgme) — with the same libraries the game uses. The launcher looks for them
-next to itself (the `lib` folder), in the game folders and in the system
-(Linux: `libopenmpt0`, `libgme0`; the AppImage has them). Old OGG files the
-built-in decoder cannot open are decoded with libvorbisfile. Opus is not
-played.
+OGG Vorbis, Opus, MP3, FLAC, WAV, MIDI and Doom MUS, tracker modules
+MOD/XM/IT/S3M (libopenmpt) and console music SPC, VGM/VGZ, NSF, GBS, GYM, HES,
+KSS, SAP, AY (libgme) — with the same libraries the game uses. The launcher
+looks for them next to itself (the `lib` folder), in the game folders and in
+the system (Linux: `libopenmpt0`, `libgme0`, `libopus0`; the AppImage has
+them). Old OGG files the built-in decoder cannot open are decoded with
+libvorbisfile, and Opus files with libopus (bundled with the launcher on
+Windows).
 
 ## Playback
 

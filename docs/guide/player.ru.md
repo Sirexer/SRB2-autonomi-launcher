@@ -25,12 +25,13 @@
 
 ## Форматы
 
-OGG Vorbis, MP3, FLAC, WAV, MIDI и Doom MUS, трекерные модули MOD/XM/IT/S3M
-(libopenmpt) и музыка приставок SPC, VGM/VGZ, NSF, GBS, GYM, HES, KSS, SAP,
-AY (libgme) — теми же библиотеками, что и сама игра. Лаунчер ищет их рядом с
-собой (папка `lib`), в папках игр и в системе (Linux: `libopenmpt0`,
-`libgme0`; в AppImage уже есть). Старые OGG, которые встроенный декодер не
-открывает, раскодирует libvorbisfile. Opus не играется.
+OGG Vorbis, Opus, MP3, FLAC, WAV, MIDI и Doom MUS, трекерные модули
+MOD/XM/IT/S3M (libopenmpt) и музыка приставок SPC, VGM/VGZ, NSF, GBS, GYM, HES,
+KSS, SAP, AY (libgme) — теми же библиотеками, что и сама игра. Лаунчер ищет их
+рядом с собой (папка `lib`), в папках игр и в системе (Linux: `libopenmpt0`,
+`libgme0`, `libopus0`; в AppImage уже есть). Старые OGG, которые встроенный
+декодер не открывает, раскодирует libvorbisfile, а Opus — libopus (на Windows
+идёт вместе с лаунчером).
 
 ## Воспроизведение
 

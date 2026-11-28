@@ -877,6 +877,13 @@ class MusicPlayer extends ChangeNotifier {
             'for Windows (next to libopenmpt); on Linux install the libvorbisfile3 package.');
       }
       rendered = (await NativeMusic.decodeVorbisInBackground(data.bytes, lib, onProgress: progress, cancelled: cancelled), null);
+    } else if (format == MusicFormat.opus) {
+      final lib = NativeMusic.findOpus(libraryDirs);
+      if (lib == null) {
+        throw UnsupportedError('Opus music is decoded by libopus, and it was not found. It comes with the launcher '
+            'for Windows; on Linux install the libopus0 package.');
+      }
+      rendered = (await NativeMusic.decodeOpusInBackground(data.bytes, lib, onProgress: progress, cancelled: cancelled), null);
     } else if (format.isSynth) {
       final wav = await MidiRenderer.renderToWavInBackground(data.bytes, sf2Path,
           onProgress: progress, cancelled: cancelled);

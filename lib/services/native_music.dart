@@ -160,6 +160,232 @@ class NativeMusic {
     return (result as TransferableTypedData).materialize().asUint8List();
   }
 
+  // ---- libopus: OGG Opus → WAV ----
+
+  /// libopus (входит в сборку SoLoud для Windows как opus.dll; в Linux — пакет
+  /// libopus0): путь или имя; null — не нашлась.
+  static String? findOpus(Iterable<String> dirs) => findLibrary(
+      Platform.isWindows
+          ? const ['opus.dll', 'libopus-0.dll', 'libopus.dll']
+          : Platform.isMacOS
+              ? const ['libopus.0.dylib', 'libopus.dylib']
+              : const ['libopus.so.0', 'libopus.so'],
+      'opus_decoder_create',
+      dirs);
+
+  /// В отдельном изоляте: OGG Opus → WAV через libopus [library].
+  static Future<Uint8List> decodeOpusInBackground(
+    Uint8List bytes,
+    String library, {
+    void Function(double progress)? onProgress,
+    bool Function()? cancelled,
+  }) async {
+    final result = await runKillable(
+      _opusJob,
+      (TransferableTypedData.fromList([bytes]), library),
+      onProgress: onProgress,
+      cancelled: cancelled,
+    );
+    return (result as TransferableTypedData).materialize().asUint8List();
+  }
+
+  /// Разбор пакетов Ogg-потока (из первого логического потока или с нужным serial).
+  static List<({Uint8List data, int granule, bool eos})> extractOggPackets(Uint8List b) {
+    final out = <({Uint8List data, int granule, bool eos})>[];
+    final bd = ByteData.sublistView(b);
+    final cur = BytesBuilder(copy: false);
+    int? targetSerial;
+    var p = 0;
+    while (p + 27 <= b.length) {
+      if (b[p] != 0x4F || b[p + 1] != 0x67 || b[p + 2] != 0x67 || b[p + 3] != 0x53) break;
+      final flags = b[p + 5];
+      final granule = bd.getInt64(p + 6, Endian.little);
+      final serial = bd.getUint32(p + 14, Endian.little);
+      final segs = b[p + 26];
+      var dataOff = p + 27 + segs;
+      if (dataOff > b.length) break;
+      var payloadLen = 0;
+      for (var i = 0; i < segs; i++) {
+        payloadLen += b[p + 27 + i];
+      }
+      if (dataOff + payloadLen > b.length) break;
+      targetSerial ??= serial;
+      if (serial == targetSerial) {
+        if (flags & 0x01 == 0 && cur.isNotEmpty) {
+          out.add((data: cur.takeBytes(), granule: -1, eos: false));
+        }
+        for (var i = 0; i < segs; i++) {
+          final segLen = b[p + 27 + i];
+          if (segLen > 0) cur.add(Uint8List.sublistView(b, dataOff, dataOff + segLen));
+          dataOff += segLen;
+          if (segLen < 255) {
+            final isLastOnPage = i == segs - 1;
+            out.add((
+              data: cur.takeBytes(),
+              granule: isLastOnPage ? granule : -1,
+              eos: isLastOnPage && (flags & 0x04 != 0),
+            ));
+          }
+        }
+        if (flags & 0x04 != 0) break;
+      } else {
+        dataOff += payloadLen;
+      }
+      p = dataOff;
+    }
+    return out;
+  }
+
+  static void _opusJob(IsolateJob job) {
+    final (data, library) = job.input as (TransferableTypedData, String);
+    final bytes = data.materialize().asUint8List();
+    final lib = _open(library) ?? (throw StateError('Cannot load $library'));
+    final packets = extractOggPackets(bytes);
+    if (packets.isEmpty) throw const FormatException('libopus: empty Ogg stream');
+
+    final head = packets.first.data;
+    // 'OpusHead'
+    if (head.length < 19 ||
+        head[0] != 0x4F ||
+        head[1] != 0x70 ||
+        head[2] != 0x75 ||
+        head[3] != 0x73 ||
+        head[4] != 0x48 ||
+        head[5] != 0x65 ||
+        head[6] != 0x61 ||
+        head[7] != 0x64) {
+      throw const FormatException('libopus: missing OpusHead');
+    }
+    final hbd = ByteData.sublistView(head);
+    final channels = head[9];
+    if (channels < 1 || channels > 8) throw FormatException('libopus: unsupported channels ($channels)');
+    var preSkip = hbd.getUint16(10, Endian.little);
+    final outputGainQ78 = hbd.getInt16(16, Endian.little);
+    final mappingFamily = head[18];
+    const sampleRate = 48000;
+    const maxFrameSize = 5760; // макс. кадр Opus: 120 мс при 48 кГц
+
+    final errPtr = calloc<Int32>();
+    Pointer<Void> dec = nullptr;
+    var isMultistream = false;
+    var pktCap = 4096;
+    var pktPtr = calloc<Uint8>(pktCap);
+    final pcmPtr = calloc<Int16>(maxFrameSize * channels);
+    Pointer<Uint8> mapPtr = nullptr;
+
+    try {
+      if (mappingFamily == 0 && (channels == 1 || channels == 2)) {
+        final create = lib.lookupFunction<
+            Pointer<Void> Function(Int32, Int32, Pointer<Int32>),
+            Pointer<Void> Function(int, int, Pointer<Int32>)>('opus_decoder_create');
+        dec = create(sampleRate, channels, errPtr);
+      } else {
+        if (head.length < 21 + channels) throw const FormatException('libopus: truncated multistream OpusHead');
+        isMultistream = true;
+        final streams = head[19];
+        final coupled = head[20];
+        mapPtr = calloc<Uint8>(channels);
+        mapPtr.asTypedList(channels).setRange(0, channels, head, 21);
+        final createMs = lib.lookupFunction<
+            Pointer<Void> Function(Int32, Int32, Int32, Int32, Pointer<Uint8>, Pointer<Int32>),
+            Pointer<Void> Function(int, int, int, int, Pointer<Uint8>, Pointer<Int32>)>(
+            'opus_multistream_decoder_create');
+        dec = createMs(sampleRate, channels, streams, coupled, mapPtr, errPtr);
+      }
+      if (dec == nullptr || errPtr.value != 0) {
+        throw StateError('opus_decoder_create failed (${errPtr.value})');
+      }
+
+      final decodeSingle = isMultistream
+          ? null
+          : lib.lookupFunction<
+              Int32 Function(Pointer<Void>, Pointer<Uint8>, Int32, Pointer<Int16>, Int32, Int32),
+              int Function(Pointer<Void>, Pointer<Uint8>, int, Pointer<Int16>, int, int)>('opus_decode');
+      final decodeMs = isMultistream
+          ? lib.lookupFunction<
+              Int32 Function(Pointer<Void>, Pointer<Uint8>, Int32, Pointer<Int16>, Int32, Int32),
+              int Function(Pointer<Void>, Pointer<Uint8>, int, Pointer<Int16>, int, int)>('opus_multistream_decode')
+          : null;
+
+      final audioStart = packets.length > 1 &&
+              packets[1].data.length >= 8 &&
+              packets[1].data[0] == 0x4F &&
+              packets[1].data[4] == 0x54
+          ? 2 // OpusTags
+          : 1;
+      final audioPackets = packets.length - audioStart;
+      final out = BytesBuilder(copy: true);
+      final gainScale = outputGainQ78 == 0 ? 1.0 : math.pow(10.0, outputGainQ78 / (20.0 * 256.0)).toDouble();
+      final initialPreSkip = preSkip;
+      var totalFrames = 0;
+      final maxFrames = _maxSeconds * sampleRate;
+
+      for (var i = audioStart; i < packets.length; i++) {
+        final pkt = packets[i];
+        if (pkt.data.isEmpty) continue;
+        if (pkt.data.length > pktCap) {
+          calloc.free(pktPtr);
+          pktCap = pkt.data.length;
+          pktPtr = calloc<Uint8>(pktCap);
+        }
+        pktPtr.asTypedList(pkt.data.length).setAll(0, pkt.data);
+        final decoded = isMultistream
+            ? decodeMs!(dec, pktPtr, pkt.data.length, pcmPtr, maxFrameSize, 0)
+            : decodeSingle!(dec, pktPtr, pkt.data.length, pcmPtr, maxFrameSize, 0);
+        if (decoded <= 0) continue;
+
+        var startFrame = 0;
+        if (preSkip > 0) {
+          final skip = math.min(preSkip, decoded);
+          preSkip -= skip;
+          startFrame = skip;
+        }
+        var keepFrames = decoded - startFrame;
+        if (pkt.eos && pkt.granule > 0) {
+          final expectedTotal = pkt.granule - initialPreSkip;
+          if (expectedTotal >= 0 && totalFrames + keepFrames > expectedTotal) {
+            keepFrames = math.max(0, expectedTotal - totalFrames);
+          }
+        }
+        if (totalFrames + keepFrames > maxFrames) {
+          keepFrames = math.max(0, maxFrames - totalFrames);
+        }
+        if (keepFrames > 0) {
+          final slice = pcmPtr.asTypedList(decoded * channels);
+          final fromIdx = startFrame * channels;
+          final toIdx = (startFrame + keepFrames) * channels;
+          if (gainScale == 1.0) {
+            out.add(Uint8List.sublistView(slice, fromIdx, toIdx));
+          } else {
+            final scaled = Int16List(keepFrames * channels);
+            for (var s = 0; s < scaled.length; s++) {
+              scaled[s] = (slice[fromIdx + s] * gainScale).round().clamp(-32768, 32767);
+            }
+            out.add(Uint8List.sublistView(scaled));
+          }
+          totalFrames += keepFrames;
+        }
+        if (audioPackets > 0) job.progress((i - audioStart + 1) / audioPackets);
+        if (totalFrames >= maxFrames) break;
+      }
+
+      final pcmBytes = out.takeBytes();
+      job.done(TransferableTypedData.fromList([
+        MidiRenderer.wav(pcmBytes.buffer.asInt16List(pcmBytes.offsetInBytes, pcmBytes.length ~/ 2), sampleRate, channels),
+      ]));
+    } finally {
+      if (dec != nullptr) {
+        final destroy = lib.lookupFunction<Void Function(Pointer<Void>), void Function(Pointer<Void>)>(
+            isMultistream ? 'opus_multistream_decoder_destroy' : 'opus_decoder_destroy');
+        destroy(dec);
+      }
+      if (mapPtr != nullptr) calloc.free(mapPtr);
+      calloc.free(errPtr);
+      calloc.free(pktPtr);
+      calloc.free(pcmPtr);
+    }
+  }
+
   // Источник для колбэков libvorbisfile (в изоляте декодера он один).
   static Uint8List _ovData = Uint8List(0);
   static int _ovPos = 0;

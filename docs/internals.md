@@ -136,7 +136,8 @@ numbers would shift). Compressed WADs (`ZWAD`, LZF) are read.
   `_renderCacheVersion` changes, so bump it when rendering changes). The own synthesizer is
   `lib/services/midi_synth.dart`; a SoundFont is read from disk in parts (only
   the samples of the notes played). Modules use libopenmpt, console music
-  libgme, old OGG libvorbisfile (all through FFI).
+  libgme, old OGG libvorbisfile, and Ogg Opus libopus (48 kHz with `OpusHead`
+  pre-skip and `OpusTags` loop points, all through FFI).
 - **MIDI device**: notes are sent by a separate isolate with its own timer
   (on Windows with `timeBeginPeriod(1)`); Windows uses `winmm`
   (`midiOutShortMsg`), Linux the ALSA sequencer

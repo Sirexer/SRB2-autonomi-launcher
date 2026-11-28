@@ -35,7 +35,7 @@ jobs:
       # Библиотеки игры для тестов плеера (модули, музыка приставок).
       - name: Install player test libraries
         timeout-minutes: 20
-        run: bash .github/scripts/apt-install.sh libgme0 libopenmpt0
+        run: bash .github/scripts/apt-install.sh libgme0 libopenmpt0 libopus0
       - run: flutter pub get
       - run: flutter analyze --no-fatal-infos --no-fatal-warnings
       - run: flutter test
@@ -57,7 +57,7 @@ jobs:
         timeout-minutes: 25
         run: >
           bash .github/scripts/apt-install.sh clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
-          libasound2-dev libgme0 libopenmpt0
+          libasound2-dev libgme0 libopenmpt0 libopus0
 
       - run: flutter pub get
       # Страна хоста на вкладке «Серверы»: база DB-IP Lite (CC BY 4.0) — в сборку.
@@ -99,7 +99,7 @@ jobs:
 
           # Music libraries the game also uses: libopenmpt (MOD/XM/IT/S3M) and
           # libgme (SPC, VGM...), with the codecs libopenmpt depends on.
-          for lib in libgme.so.0 libopenmpt.so.0 libmpg123.so.0 libogg.so.0 libvorbis.so.0 libvorbisfile.so.3; do
+          for lib in libgme.so.0 libopenmpt.so.0 libopus.so.0 libmpg123.so.0 libogg.so.0 libvorbis.so.0 libvorbisfile.so.3; do
             path="$(ldconfig -p | awk -v l="$lib" '$1 == l && /x86-64/ {print $NF}' | head -1)"
             if [ -n "$path" ]; then cp -L "$path" "$APPDIR/usr/bin/lib/"; echo "Bundled $path"; else echo "Not found: $lib"; fi
             # Its license goes with it, in lib/licenses (libgme is LGPL).

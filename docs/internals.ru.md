@@ -130,7 +130,8 @@ WAD (`ZWAD`, LZF) читаются.
   `_renderCacheVersion`, её поднимают, когда меняется отрисовка). Свой синтезатор —
   `lib/services/midi_synth.dart`; SoundFont читается с диска частями (только
   сэмплы звучащих нот). Модули — libopenmpt, приставки — libgme, старые OGG —
-  libvorbisfile (через FFI).
+  libvorbisfile, Ogg Opus — libopus (48 кГц с учётом `OpusHead` pre-skip и
+  меток петли из `OpusTags`, всё через FFI).
 - **MIDI-устройство**: ноты отправляет отдельный изолят по своему таймеру
   (на Windows — `timeBeginPeriod(1)`); Windows — `winmm` (`midiOutShortMsg`),
   Linux — ALSA sequencer (`snd_seq_event_output_direct`). Перемотка — тишина

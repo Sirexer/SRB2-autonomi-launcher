@@ -19,8 +19,8 @@ enum MusicFormat {
 }
 
 extension MusicFormatInfo on MusicFormat {
-  /// Можно ли проиграть в лаунчере (Opus движок не собран).
-  bool get playable => this != MusicFormat.opus && this != MusicFormat.unknown;
+  /// Можно ли проиграть в лаунчере.
+  bool get playable => this != MusicFormat.unknown;
 
   /// Через встроенный синтезатор MIDI.
   bool get isSynth => this == MusicFormat.midi || this == MusicFormat.mus;
@@ -32,7 +32,7 @@ extension MusicFormatInfo on MusicFormat {
   bool get isGme => index >= MusicFormat.spc.index && index <= MusicFormat.ay.index;
 
   /// Сначала рендерится в WAV (синтезатором или библиотекой).
-  bool get isRendered => isSynth || isTracker || isGme;
+  bool get isRendered => isSynth || isTracker || isGme || this == MusicFormat.opus;
 
   String get label => switch (this) {
         MusicFormat.opus => 'Opus',

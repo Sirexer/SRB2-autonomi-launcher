@@ -241,7 +241,7 @@ void main() {
     expect(MusicScanner.detectFormat(b(ascii.encode('NESM\x1A'))), MusicFormat.nsf);
     expect(MusicScanner.formatFromExtension('it'), MusicFormat.it);
     expect(MusicScanner.formatFromExtension('vgz'), MusicFormat.vgz);
-    expect(MusicFormat.opus.playable, isFalse);
+    expect(MusicFormat.opus.playable && MusicFormat.opus.isRendered, isTrue);
     expect(MusicFormat.ogg.playable, isTrue);
     expect(MusicFormat.xm.playable && MusicFormat.xm.isTracker && !MusicFormat.xm.isGme, isTrue);
     expect(MusicFormat.vgz.isGme && MusicFormat.spc.isGme && MusicFormat.ay.isGme, isTrue);
@@ -677,5 +677,67 @@ void main() {
 
     final details = MusicDetails.read([(pk3, 'music/O_TEST.flac', MusicFormat.flac)]);
     expect(details[(pk3, 'music/O_TEST.flac')]?.durationMs, 2000);
+  });
+
+  test('Opus format metadata, Ogg packet extraction, and libopus decoding', () async {
+    expect(MusicFormat.opus.playable, isTrue);
+    expect(MusicFormat.opus.isRendered, isTrue);
+
+    Uint8List oggPage(int flags, int granule, int serial, int seq, List<int> segs, List<int> payload) {
+      final out = Uint8List(27 + segs.length + payload.length);
+      final bd = ByteData.sublistView(out);
+      out.setAll(0, ascii.encode('OggS'));
+      out[5] = flags;
+      bd.setInt64(6, granule, Endian.little);
+      bd.setUint32(14, serial, Endian.little);
+      bd.setUint32(18, seq, Endian.little);
+      out[26] = segs.length;
+      out.setRange(27, 27 + segs.length, segs);
+      out.setRange(27 + segs.length, out.length, payload);
+      return out;
+    }
+
+    final head = Uint8List(19);
+    head.setAll(0, ascii.encode('OpusHead'));
+    head[8] = 1; // version
+    head[9] = 2; // channels
+    ByteData.sublistView(head).setUint16(10, 312, Endian.little); // pre-skip
+    ByteData.sublistView(head).setUint32(12, 48000, Endian.little);
+    final tags = Uint8List.fromList([...ascii.encode('OpusTags'), 0, 0, 0, 0, 0, 0, 0, 0]);
+    // Двухстраничный аудиопакет (проверка склейки через 255-байтный сегмент) + обычный 20 мс кадр.
+    final frame1 = <int>[0xFC, ...List.filled(260, 0)];
+    final frame2 = <int>[0xFC, 0xFF, 0xFE];
+    final opusBytes = Uint8List.fromList([
+      ...oggPage(0x02, 0, 7, 0, [head.length], head),
+      ...oggPage(0x00, 0, 7, 1, [tags.length], tags),
+      ...oggPage(0x00, -1, 7, 2, [255], frame1.sublist(0, 255)),
+      ...oggPage(0x01, 960, 7, 3, [frame1.length - 255, frame2.length], [...frame1.sublist(255), ...frame2]),
+      ...oggPage(0x04, 1920, 7, 4, const [], const []),
+    ]);
+
+    expect(MusicScanner.detectFormat(opusBytes), MusicFormat.opus);
+    expect(MusicScanner.durationMs(opusBytes, MusicFormat.opus), ((1920 - 312) * 1000 / 48000).round());
+
+    final packets = NativeMusic.extractOggPackets(opusBytes);
+    expect(packets.length, 4);
+    expect(packets[2].data.length, frame1.length);
+    expect(packets[3].data, frame2);
+
+    final lib = NativeMusic.findOpus([
+      p.join('build', 'windows', 'x64', 'runner', 'Release'),
+      p.join('build', 'windows', 'x64', 'runner', 'Debug'),
+      p.join('windows', 'flutter', 'ephemeral', '.plugin_symlinks', 'flutter_soloud', 'windows', 'libs'),
+    ]);
+    if (lib == null) {
+      markTestSkipped('libopus not found');
+      return;
+    }
+    final wav = await NativeMusic.decodeOpusInBackground(opusBytes, lib);
+    expect(MusicScanner.detectFormat(wav), MusicFormat.wav);
+    final wbd = ByteData.sublistView(wav);
+    expect(wbd.getUint16(22, Endian.little), 2); // stereo
+    expect(wbd.getUint32(24, Endian.little), 48000); // 48 kHz
+    // 2 * 960 (20 ms frames) - 312 pre-skip = 1608 stereo frames.
+    expect((wav.length - 44) ~/ 4, 1608);
   });
 }
