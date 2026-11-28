@@ -1762,5 +1762,7 @@
   "Viewing progress": "Переглядає прогрес",
   "Browsing replays": "Переглядає реплеї",
   "Watching replay": "Дивиться повтор",
-  "Character: {name}": "Персонаж: {name}"
+  "Character: {name}": "Персонаж: {name}",
+  "Non-Latin filename ({name}): the game may fail to find this file with -file. Rename it using Latin characters.": "Кирилиця або нелатинські символи в назві файлу ({name}): гра може не знайти його під час запуску з -file. Перейменуйте файл латиницею.",
+  "Add bind": "Додати клавішу"
 }

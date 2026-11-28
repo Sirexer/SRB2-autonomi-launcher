@@ -666,6 +666,48 @@ void main() {
       await temp.delete(recursive: true);
     }
   });
+
+  test('decodes CP1251 and UTF-8 Cyrillic addon names and patches headers without throwing', () {
+    // Заголовок .lmp с именем аддона "тест.pk3" в Windows-1251 (раньше читалось как "òåñò.pk3").
+    final cp1251Bytes = [0xF2, 0xE5, 0xF1, 0xF2, ...ascii.encode('.pk3')];
+    final sum = List<int>.filled(16, 0x5A);
+    final rawNameBytes = _buildKartReplayBytes(addons: [(latin1.decode(cp1251Bytes), sum)]);
+    final parsed = ReplayScanner.parseBytes(
+      rawNameBytes,
+      path: '/tmp/cp1251.lmp',
+      relativePlayPath: 'cp1251.lmp',
+      folder: 'main',
+      size: rawNameBytes.length,
+      modified: DateTime.now(),
+    );
+    expect(parsed.addons.single.name, 'тест.pk3');
+    expect(ReplayScanner.hasNonAscii(parsed.addons.single.name), isTrue);
+
+    // UTF-8 байты тоже читаются верно, а пересборка заголовка с кириллицей не падает.
+    final utfBytes = _buildKartReplayBytes(addons: [(latin1.decode(utf8.encode('тест.pk3')), sum)]);
+    final parsedUtf = ReplayScanner.parseBytes(
+      utfBytes,
+      path: '/tmp/utf8.lmp',
+      relativePlayPath: 'utf8.lmp',
+      folder: 'main',
+      size: utfBytes.length,
+      modified: DateTime.now(),
+    );
+    expect(parsedUtf.addons.single.name, 'тест.pk3');
+
+    final patched = ReplayScanner.patchHeaderAddons(rawNameBytes, [
+      ReplayAddon('тест_аддон.pk3', 'ab' * 16),
+    ]);
+    final reparsed = ReplayScanner.parseBytes(
+      patched,
+      path: '/tmp/patched.lmp',
+      relativePlayPath: 'patched.lmp',
+      folder: 'main',
+      size: patched.length,
+      modified: DateTime.now(),
+    );
+    expect(reparsed.addons.single.name, 'тест_аддон.pk3');
+  });
 }
 
 int _findLastBytes(Uint8List hay, List<int> needle) {

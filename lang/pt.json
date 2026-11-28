@@ -1762,5 +1762,7 @@
   "Viewing progress": "Vendo progresso",
   "Browsing replays": "Vendo replays",
   "Watching replay": "Assistindo replay",
-  "Character: {name}": "Personagem: {name}"
+  "Character: {name}": "Personagem: {name}",
+  "Non-Latin filename ({name}): the game may fail to find this file with -file. Rename it using Latin characters.": "Nome de arquivo não latino ({name}): o jogo pode não encontrar este arquivo com -file. Renomeie usando caracteres latinos.",
+  "Add bind": "Adicionar tecla"
 }

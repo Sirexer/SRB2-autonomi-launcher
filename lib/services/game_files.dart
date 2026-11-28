@@ -98,7 +98,11 @@ class GameFiles {
     return false;
   }
 
-  static final Map<String, String?> _deepCache = {};
+  static final Map<String, ({DateTime at, String? path})> _deepCache = {};
+  static const _missTtl = Duration(seconds: 3);
+
+  /// Сбрасывает кэш глубокого поиска (после ручного обновления или смены папки игры).
+  static void clearCache() => _deepCache.clear();
 
   /// Ищет все отсутствующие файлы из [names] за один обход в фоновом изоляте,
   /// чтобы не блокировать цикл событий главного потока при проверке папки игры.
@@ -106,14 +110,22 @@ class GameFiles {
     final prefix = '${roots.join('|')}|';
     final result = <String, String?>{};
     final uncached = <String>{};
+    final now = DateTime.now();
     for (final name in names) {
       final lower = name.toLowerCase();
       final key = '$prefix$lower';
-      if (_deepCache.containsKey(key)) {
-        result[lower] = _deepCache[key];
-      } else {
-        uncached.add(lower);
+      final cached = _deepCache[key];
+      if (cached != null) {
+        final valid = cached.path != null
+            ? File(cached.path!).existsSync()
+            : now.difference(cached.at) < _missTtl;
+        if (valid) {
+          result[lower] = cached.path;
+          continue;
+        }
+        _deepCache.remove(key);
       }
+      uncached.add(lower);
     }
     if (uncached.isEmpty || roots.isEmpty) return result;
 
@@ -152,9 +164,10 @@ class GameFiles {
       return hits;
     });
 
+    final storedAt = DateTime.now();
     for (final lower in uncached) {
       final path = found[lower];
-      _deepCache['$prefix$lower'] = path;
+      _deepCache['$prefix$lower'] = (at: storedAt, path: path);
       result[lower] = path;
     }
     return result;

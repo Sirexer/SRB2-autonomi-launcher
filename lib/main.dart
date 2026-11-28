@@ -433,12 +433,25 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
       );
 
   Future<void> _refreshLocalAddons() async {
+    GameFiles.clearCache();
     setState(() => _refreshingLocal = true);
     try {
       await _refreshServerAddons(rescan: true);
     } finally {
       if (mounted) setState(() => _refreshingLocal = false);
     }
+  }
+
+  /// Убирает пропавший с диска локальный аддон из списка, закрывает его страницу и пересканирует.
+  void _handleMissingLocalAddon(String path) {
+    final had = _serverAddonFiles.contains(path) || _folderAddonFiles.contains(path) || _selectedLocalFile == path;
+    if (!had) return;
+    setState(() {
+      _serverAddonFiles = [for (final f in _serverAddonFiles) if (f != path) f];
+      _folderAddonFiles = [for (final f in _folderAddonFiles) if (f != path) f];
+      if (_selectedLocalFile == path) _selectedLocalFile = null;
+    });
+    if (!_refreshingLocal) unawaited(_refreshLocalAddons());
   }
 
   /// Выбранный файл из раздела «Скачано с серверов» (вместо аддона репозитория).
@@ -642,6 +655,12 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
         AppActivity.visible.value =
             state != AppLifecycleState.hidden && state != AppLifecycleState.paused && state != AppLifecycleState.detached;
         AppActivity.focused.value = state == AppLifecycleState.resumed;
+        if (state == AppLifecycleState.resumed &&
+            _currentTab == 0 &&
+            _selectedLocalFile != null &&
+            !File(_selectedLocalFile!).existsSync()) {
+          _handleMissingLocalAddon(_selectedLocalFile!);
+        }
       },
     );
     _loadSavedData();
@@ -1599,6 +1618,8 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
   Future<String?> _setGameFolder(String raw) async {
     final folder = PlatformUtils.cleanUserPath(raw);
     if (folder.isNotEmpty && !await Directory(folder).exists()) return tr('Folder does not exist');
+    if (!mounted) return null;
+    GameFiles.clearCache();
     setState(() {
       srb2FolderPath = folder.isEmpty ? null : folder;
       fileStatuses = {};
@@ -3195,10 +3216,16 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
                       style: const TextStyle(fontSize: 11),
                       overflow: TextOverflow.ellipsis,
                     ),
-                    onTap: () => setState(() {
-                      _selectedLocalFile = f;
-                      selectedMod = null;
-                    }),
+                    onTap: () {
+                      if (!File(f).existsSync()) {
+                        _handleMissingLocalAddon(f);
+                        return;
+                      }
+                      setState(() {
+                        _selectedLocalFile = f;
+                        selectedMod = null;
+                      });
+                    },
                   ),
               ],
             ),
@@ -3208,6 +3235,11 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
 
   /// Карточка файла, скачанного с сервера.
   Widget _buildLocalAddonCard(String path) {
+    if (!File(path).existsSync()) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _handleMissingLocalAddon(path);
+      });
+    }
     final entry = _queueEntryFor(path);
     final inQueue = selectedFilesQueue.contains(entry);
     final info = _serverAddonInfo[path];

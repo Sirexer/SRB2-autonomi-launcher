@@ -8,16 +8,28 @@
 
 // One launcher at a time (per Windows session): two would fight over the
 // antd port and the same settings and caches. A second start shows the
-// window of the running launcher and exits. "--new-instance" skips this.
+// window of the running launcher and exits. "--new-instance" skips this;
+// "--wait-single-instance" waits briefly for the old process to exit and still
+// acquires the mutex (used after self-update restarts).
 static bool ShowRunningInstance(const wchar_t* command_line) {
   if (command_line != nullptr && ::wcsstr(command_line, L"--new-instance") != nullptr) {
     return false;
   }
+  const bool wait_exit =
+      command_line != nullptr && ::wcsstr(command_line, L"--wait-single-instance") != nullptr;
   // Kept open for the lifetime of the process: the name is taken until exit.
-  ::CreateMutexW(nullptr, FALSE, L"Local\\SRB2AutonomiLauncher.SingleInstance");
+  HANDLE mutex = ::CreateMutexW(nullptr, FALSE, L"Local\\SRB2AutonomiLauncher.SingleInstance");
+  if (::GetLastError() == ERROR_ALREADY_EXISTS && wait_exit) {
+    for (int i = 0; i < 50 && ::GetLastError() == ERROR_ALREADY_EXISTS; i++) {
+      if (mutex != nullptr) ::CloseHandle(mutex);
+      ::Sleep(100);
+      mutex = ::CreateMutexW(nullptr, FALSE, L"Local\\SRB2AutonomiLauncher.SingleInstance");
+    }
+  }
   if (::GetLastError() != ERROR_ALREADY_EXISTS) {
     return false;
   }
+  if (mutex != nullptr) ::CloseHandle(mutex);
   HWND existing = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"SRB2 Autonomi Launcher");
   if (existing != nullptr) {
     ::ShowWindow(existing, ::IsIconic(existing) ? SW_RESTORE : SW_SHOW);

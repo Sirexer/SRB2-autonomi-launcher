@@ -439,8 +439,9 @@ class LauncherUpdate {
         env.remove(k);
       }
     }
-    // --new-instance: старое окно ещё закрывается, проверка «один лаунчер» не мешает.
-    await Process.start(exe, ['--new-instance'],
+    // --wait-single-instance: ждёт выхода старого процесса и занимает блокировку
+    // единственного экземпляра, чтобы после обновления защита не отключалась.
+    await Process.start(exe, ['--wait-single-instance'],
         mode: ProcessStartMode.detached,
         workingDirectory: p.dirname(exe),
         environment: env,

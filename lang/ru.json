@@ -1762,5 +1762,7 @@
   "Viewing progress": "Смотрит прогресс",
   "Browsing replays": "Просматривает реплеи",
   "Watching replay": "Смотрит реплей",
-  "Character: {name}": "Персонаж: {name}"
+  "Character: {name}": "Персонаж: {name}",
+  "Non-Latin filename ({name}): the game may fail to find this file with -file. Rename it using Latin characters.": "Кириллица или нелатинские символы в имени файла ({name}): игра может не увидеть его при запуске с -file. Переименуйте файл латиницей.",
+  "Add bind": "Добавить клавишу"
 }

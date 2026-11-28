@@ -278,7 +278,7 @@ class Srb2ConfigDocument {
     _cvars[key] = sanitized;
   }
 
-  void setControl(int player, String command, {String? primary, String? secondary}) {
+  void setControl(int player, String command, {String? primary, String? secondary, List<String>? extraKeys}) {
     final key = '$player:${command.toLowerCase()}';
     var bind = _controls[key];
     if (bind == null) {
@@ -287,6 +287,7 @@ class Srb2ConfigDocument {
         command: command,
         primary: primary ?? 'KEY0',
         secondary: secondary ?? '',
+        extraKeys: extraKeys ?? const [],
       );
       _controls[key] = bind;
       _controlOrder.add(key);
@@ -294,6 +295,11 @@ class Srb2ConfigDocument {
     }
     if (primary != null) bind.primary = primary;
     if (secondary != null) bind.secondary = secondary;
+    if (extraKeys != null) {
+      bind.extraKeys
+        ..clear()
+        ..addAll(extraKeys);
+    }
   }
 
   bool isCvarDirty(String name) {
@@ -346,14 +352,28 @@ class Srb2ConfigDocument {
   /// Заменяет текущие значения из другого документа (например, из `.bak`), сохраняя
   /// несохранённый статус до явного Save.
   void applyFrom(Srb2ConfigDocument source) {
+    _cvars.clear();
+    _origNames.clear();
+    _controls.clear();
+    _controlOrder.clear();
     for (final entry in source.entries) {
       setCvar(entry.key, entry.value);
     }
     for (final player in const [1, 2, 3, 4]) {
       for (final b in source.controlsForPlayer(player)) {
-        setControl(player, b.command, primary: b.primary, secondary: b.secondary);
+        setControl(
+          player,
+          b.command,
+          primary: b.primary,
+          secondary: b.secondary,
+          extraKeys: b.extraKeys,
+        );
       }
     }
+    // Убираем из _lines отсутствующие в источнике строки, чтобы serialize() не подставил старые raw-значения.
+    _lines.removeWhere((line) =>
+        (line.kind == _LineKind.cvar && line.key != null && !_cvars.containsKey(line.key)) ||
+        (line.kind == _LineKind.control && line.key != null && !_controls.containsKey(line.key)));
   }
 
   /// Собирает текст `.cfg` файла, сохраняя комментарии и порядок исходных строк.

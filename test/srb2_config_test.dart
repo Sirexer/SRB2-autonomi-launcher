@@ -125,6 +125,24 @@ setcontrol4 "a" "A" "A BUTTON"
       expect(saved, contains('setcontrol3 "up" "w" "D-PAD UP" "L-STICK UP"'));
       expect(saved, contains('setcontrol4 "a" "A" "A BUTTON"'));
     });
+
+    test('applyFrom preserves 4-key Ring Racers binds and removes stale keys', () {
+      final current = Srb2ConfigDocument.parse('''
+stale_cvar "old"
+setcontrol "stale_cmd" "x"
+setcontrol "accelerate" "w"
+''');
+      final backup = Srb2ConfigDocument.parse('''
+fullscreen "1"
+setcontrol "accelerate" "W" "UP" "JOY1" "L-STICK UP"
+''');
+      current.applyFrom(backup);
+      final out = current.serialize();
+      expect(out, isNot(contains('stale_cvar')));
+      expect(out, isNot(contains('stale_cmd')));
+      expect(out, contains('fullscreen "1"'));
+      expect(out, contains('setcontrol "accelerate" "W" "UP" "JOY1" "L-STICK UP"'));
+    });
   });
 
   group('Srb2ConfigSchema', () {

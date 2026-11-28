@@ -34,5 +34,12 @@ void main() {
     final found = await GameFiles.resolveAsync(Games.srb2, folder, launch, ['srb2.pk3', 'player.dta', 'zones.pk3']);
     // srb2.pk3 — рядом со сборкой, zones.pk3 — вглубь из папки сборки; player.dta соседней версии — нет.
     expect(found, [pk3.path, zones.path]);
+
+    // Перемещение/удаление закэшированного файла автоматически инвалидирует кэш _deepCache.
+    await zones.delete();
+    final moved = File(p.join(folder, 'custom_sub', 'zones.pk3'));
+    await moved.create(recursive: true);
+    final foundAfterMove = await GameFiles.resolveAsync(Games.srb2, folder, launch, ['srb2.pk3', 'zones.pk3']);
+    expect(foundAfterMove, [pk3.path, moved.path]);
   });
 }

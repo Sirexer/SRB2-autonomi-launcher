@@ -1395,14 +1395,29 @@ class _ReplaysTabState extends State<ReplaysTab> {
                   runSpacing: 6,
                   children: [
                     for (final path in detected)
-                      Tooltip(
-                        message: tr('Detected by folder "{folder}"', {'folder': r.folder}),
-                        child: Chip(
-                          visualDensity: VisualDensity.compact,
-                          avatar: const Icon(Icons.check_circle, size: 15, color: Colors.green),
-                          label: Text(p.basename(path), style: const TextStyle(fontSize: 11)),
-                        ),
-                      ),
+                      () {
+                        final nonAscii = _addonHasNonAscii(p.basename(path), path);
+                        return Tooltip(
+                          message: nonAscii
+                              ? tr(
+                                  'Non-Latin filename ({name}): the game may fail to find this file with -file. Rename it using Latin characters.',
+                                  {'name': p.basename(path)},
+                                )
+                              : tr('Detected by folder "{folder}"', {'folder': r.folder}),
+                          child: Chip(
+                            visualDensity: VisualDensity.compact,
+                            avatar: Icon(
+                              nonAscii ? Icons.warning_amber_rounded : Icons.check_circle,
+                              size: 15,
+                              color: nonAscii ? Colors.orangeAccent : Colors.green,
+                            ),
+                            label: Text(
+                              p.basename(path),
+                              style: TextStyle(fontSize: 11, color: nonAscii ? Colors.orangeAccent : null),
+                            ),
+                          ),
+                        );
+                      }(),
                   ],
                 )
               else if (widget.findRepoFolderAddon?.call(r.folder) case final repoMatch?)
@@ -1435,14 +1450,41 @@ class _ReplaysTabState extends State<ReplaysTab> {
     );
   }
 
+  bool _addonHasNonAscii(String name, [String? resolvedPath]) {
+    if (ReplayScanner.hasNonAscii(name)) return true;
+    if (resolvedPath == null) return false;
+    final folder = widget.gameFolder;
+    final rel = folder != null && p.isWithin(folder, resolvedPath)
+        ? p.relative(resolvedPath, from: folder)
+        : p.basename(resolvedPath);
+    return ReplayScanner.hasNonAscii(rel);
+  }
+
   Widget _buildAddonChip(ReplayAddon a, ThemeData theme) {
     final resolved = _localAddonsByMd5[a.md5];
+    final nonAscii = _addonHasNonAscii(a.name, resolved?.path);
     if (resolved != null) {
-      if (resolved.exact) {
+      if (resolved.exact && !nonAscii) {
         return Chip(
           visualDensity: VisualDensity.compact,
           avatar: const Icon(Icons.check_circle, size: 15, color: Colors.green),
           label: Text(a.name, style: const TextStyle(fontSize: 11)),
+        );
+      }
+      if (nonAscii) {
+        final msg = tr(
+          'Non-Latin filename ({name}): the game may fail to find this file with -file. Rename it using Latin characters.',
+          {'name': p.basename(resolved.path)},
+        );
+        return Tooltip(
+          message: resolved.exact
+              ? msg
+              : '${tr('Different version on disk ({path}) — replay header will be updated', {'path': p.basename(resolved.path)})}\n$msg',
+          child: Chip(
+            visualDensity: VisualDensity.compact,
+            avatar: const Icon(Icons.warning_amber_rounded, size: 15, color: Colors.orangeAccent),
+            label: Text(a.name, style: const TextStyle(fontSize: 11, color: Colors.orangeAccent)),
+          ),
         );
       }
       return Tooltip(
@@ -1468,10 +1510,18 @@ class _ReplaysTabState extends State<ReplaysTab> {
         },
       );
     }
-    return Chip(
+    final chip = Chip(
       visualDensity: VisualDensity.compact,
       avatar: const Icon(Icons.warning_amber_rounded, size: 15, color: Colors.orangeAccent),
       label: Text('${a.name} (${tr('Missing')})', style: const TextStyle(fontSize: 11, color: Colors.orangeAccent)),
+    );
+    if (!nonAscii) return chip;
+    return Tooltip(
+      message: tr(
+        'Non-Latin filename ({name}): the game may fail to find this file with -file. Rename it using Latin characters.',
+        {'name': a.name},
+      ),
+      child: chip,
     );
   }
 

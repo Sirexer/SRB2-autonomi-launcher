@@ -222,7 +222,7 @@ class ReplayScanner {
         break;
       }
     }
-    return latin1.decode(Uint8List.sublistView(bytes, start, end));
+    return _decodeCstr(Uint8List.sublistView(bytes, start, end));
   }
 
   /// Разбирает заголовок `.lmp`-файла SRB2 (2.1/2.2) или Ring Racers (`\xf0KartReplay\x0f`).
@@ -319,7 +319,7 @@ class ReplayScanner {
           end++;
         }
         if (end >= bytes.length || bytes[end] != 0) return fallback();
-        final name = latin1.decode(Uint8List.sublistView(bytes, off, end));
+        final name = _decodeCstr(Uint8List.sublistView(bytes, off, end));
         off = end + 1;
         if (off + 16 > bytes.length) return fallback();
         final md5 = _hex(bytes, off, 16);
@@ -390,38 +390,28 @@ class ReplayScanner {
     final checksum = _hex(bytes, 0x50, 16);
 
     var off = 0x64;
-    var mapEnd = off;
-    while (mapEnd < bytes.length && bytes[mapEnd] != 0 && mapEnd - off < 64) {
-      mapEnd++;
-    }
-    if (mapEnd >= bytes.length || bytes[mapEnd] != 0) return fallback();
-    final mapName = latin1.decode(Uint8List.sublistView(bytes, off, mapEnd)).toUpperCase();
-    off = mapEnd + 1 + 16 + 2; // '\0' + mapmd5(16) + demoflags(2)
+    final mapRes = _readCstr(bytes, off, maxLen: 64);
+    if (mapRes == null) return fallback();
+    final mapName = mapRes.$1.toUpperCase();
+    off = mapRes.$2 + 16 + 2; // mapmd5(16) + demoflags(2)
     if (off >= bytes.length) return fallback();
 
-    var gtEnd = off;
-    while (gtEnd < bytes.length && bytes[gtEnd] != 0 && gtEnd - off < 64) {
-      gtEnd++;
-    }
-    if (gtEnd >= bytes.length || bytes[gtEnd] != 0) return fallback();
-    final gametype = latin1.decode(Uint8List.sublistView(bytes, off, gtEnd));
-    off = gtEnd + 1 + 1; // '\0' + speed/flags byte
+    final gtRes = _readCstr(bytes, off, maxLen: 64);
+    if (gtRes == null) return fallback();
+    final gametype = gtRes.$1;
+    off = gtRes.$2 + 1; // speed/flags byte
     if (off >= bytes.length) return fallback();
 
     final numAddons = bytes[off++];
     final addons = <ReplayAddon>[];
     for (var i = 0; i < numAddons; i++) {
-      var end = off;
-      while (end < bytes.length && bytes[end] != 0 && end - off < 260) {
-        end++;
-      }
-      if (end >= bytes.length || bytes[end] != 0) return fallback();
-      final name = latin1.decode(Uint8List.sublistView(bytes, off, end));
-      off = end + 1;
+      final res = _readCstr(bytes, off, maxLen: 260);
+      if (res == null) return fallback();
+      off = res.$2;
       if (off + 16 > bytes.length) return fallback();
       final md5Hex = _hex(bytes, off, 16);
       off += 16;
-      if (name.isNotEmpty) addons.add(ReplayAddon(name, md5Hex));
+      if (res.$1.isNotEmpty) addons.add(ReplayAddon(res.$1, md5Hex));
     }
 
     final skins = <String>[];
@@ -504,13 +494,66 @@ class ReplayScanner {
     );
   }
 
+  /// Есть ли в строке не-ASCII символы (кириллица и т.п.): C-код игры на Windows не находит такие файлы через `-file`.
+  static bool hasNonAscii(String s) => s.codeUnits.any((c) => c > 127);
+
+  static const _cp1251High = [
+    0x0402, 0x0403, 0x201A, 0x0453, 0x201E, 0x2026, 0x2020, 0x2021, // 80..87
+    0x20AC, 0x2030, 0x0409, 0x2039, 0x040A, 0x040C, 0x040B, 0x040F, // 88..8F
+    0x0452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, // 90..97
+    0x0098, 0x2122, 0x0459, 0x203A, 0x045A, 0x045C, 0x045B, 0x045F, // 98..9F
+    0x00A0, 0x040E, 0x045E, 0x0408, 0x00A4, 0x0490, 0x00A6, 0x00A7, // A0..A7
+    0x0401, 0x00A9, 0x0404, 0x00AB, 0x00AC, 0x00AD, 0x00AE, 0x0407, // A8..AF
+    0x00B0, 0x00B1, 0x0406, 0x0456, 0x0491, 0x00B5, 0x00B6, 0x00B7, // B0..B7
+    0x0451, 0x2116, 0x0454, 0x00BB, 0x0458, 0x0405, 0x0455, 0x0457, // B8..BF
+  ];
+
+  static String _decodeCstr(Uint8List slice) {
+    try {
+      return utf8.decode(slice, allowMalformed: false);
+    } on FormatException {
+      // На русской Windows игра пишет пути в заголовок .lmp в CP1251.
+      final buf = StringBuffer();
+      for (final b in slice) {
+        if (b < 0x80) {
+          buf.writeCharCode(b);
+        } else if (b >= 0xC0) {
+          buf.writeCharCode(0x0410 + (b - 0xC0));
+        } else {
+          buf.writeCharCode(_cp1251High[b - 0x80]);
+        }
+      }
+      return buf.toString();
+    }
+  }
+
+  static List<int> _encodeHeaderName(String name) {
+    if (!Platform.isWindows) return utf8.encode(name);
+    final out = <int>[];
+    for (final rune in name.runes) {
+      if (rune < 0x80) {
+        out.add(rune);
+      } else if (rune >= 0x0410 && rune <= 0x044F) {
+        out.add(0xC0 + (rune - 0x0410));
+      } else {
+        final idx = _cp1251High.indexOf(rune);
+        if (idx >= 0) {
+          out.add(0x80 + idx);
+        } else {
+          out.addAll(utf8.encode(String.fromCharCode(rune)));
+        }
+      }
+    }
+    return out;
+  }
+
   static (String, int)? _readCstr(Uint8List bytes, int start, {int maxLen = 260}) {
     var end = start;
     while (end < bytes.length && bytes[end] != 0 && end - start < maxLen) {
       end++;
     }
     if (end >= bytes.length || bytes[end] != 0) return null;
-    return (latin1.decode(Uint8List.sublistView(bytes, start, end)), end + 1);
+    return (_decodeCstr(Uint8List.sublistView(bytes, start, end)), end + 1);
   }
 
   static List<ReplayAddon>? _readAddonList(
@@ -859,7 +902,7 @@ class ReplayScanner {
 
     (String, int) readStr(int p0) {
       final (len, next) = readTypedInt(p0);
-      final s = latin1.decode(Uint8List.sublistView(b, next, next + len));
+      final s = _decodeCstr(Uint8List.sublistView(b, next, next + len));
       return (s, next + len);
     }
 
@@ -1101,7 +1144,14 @@ class ReplayScanner {
       final disp = resp.headers.value('content-disposition');
       if (disp != null) {
         final m = RegExp(r'''filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?''', caseSensitive: false).firstMatch(disp);
-        if (m != null) fileName = Uri.decodeComponent(m.group(1)!.trim());
+        if (m != null) {
+          final raw = m.group(1)!.trim();
+          try {
+            fileName = Uri.decodeComponent(raw);
+          } catch (_) {
+            fileName = raw;
+          }
+        }
       }
       if (fileName.isEmpty) {
         fileName = uri.pathSegments.where((s) => s.isNotEmpty).lastOrNull ?? 'replay.lmp';
@@ -1160,7 +1210,7 @@ class ReplayScanner {
     out.addByte(count & 0xFF);
     out.addByte((count >> 8) & 0xFF);
     for (final a in addons) {
-      out.add(latin1.encode(a.name));
+      out.add(_encodeHeaderName(a.name));
       out.addByte(0);
       out.add(_hexToBytes(a.md5, 16));
     }
@@ -1201,7 +1251,7 @@ class ReplayScanner {
     out.addByte(count);
     for (var i = 0; i < count; i++) {
       final a = addons[i];
-      out.add(latin1.encode(a.name));
+      out.add(_encodeHeaderName(a.name));
       out.addByte(0);
       out.add(_hexToBytes(a.md5, hashBytes));
       if (extraBytes > 0) {

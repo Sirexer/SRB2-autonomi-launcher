@@ -812,7 +812,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
             ? tr('The folder with {file}. The game is started with it as the working folder, so the config and addons come from it even if the builds are elsewhere.',
                 {'file': _g.mainFile})
             : tr('Usually ~/{folder}. The game is started with it as the working folder.',
-                {'folder': _g.linuxDataFolders.first})),
+                {'folder': _g.linuxDataFolders.firstOrNull ?? _g.id})),
         // Подсказка и ошибка — под строкой, а не внутри поля: иначе поле выше
         // кнопок и «Save» не на одной линии с ним.
         Row(
@@ -827,7 +827,7 @@ class _SettingsDialogState extends State<SettingsDialog> {
                 onSubmitted: _saveFolder,
                 decoration: InputDecoration(
                   labelText: tr('Game folder path'),
-                  hintText: isWin ? 'C:\\Games\\${_g.name}' : '~/${_g.linuxDataFolders.first}',
+                  hintText: isWin ? 'C:\\Games\\${_g.name}' : '~/${_g.linuxDataFolders.firstOrNull ?? _g.id}',
                   border: const OutlineInputBorder(),
                   enabledBorder: _folderError == null
                       ? null

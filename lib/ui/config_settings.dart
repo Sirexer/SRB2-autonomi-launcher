@@ -167,11 +167,11 @@ class ConfigSettingsState extends State<ConfigSettings> {
     _notifyDirty();
   }
 
-  void _setControl(int player, String command, {String? primary, String? secondary}) {
+  void _setControl(int player, String command, {String? primary, String? secondary, List<String>? extraKeys}) {
     final doc = _doc;
     if (doc == null) return;
     setState(() {
-      doc.setControl(player, command, primary: primary, secondary: secondary);
+      doc.setControl(player, command, primary: primary, secondary: secondary, extraKeys: extraKeys);
     });
     _notifyDirty();
   }
@@ -954,6 +954,9 @@ class ConfigSettingsState extends State<ConfigSettings> {
   Widget _buildBindRow(Srb2ConfigDocument doc, ControlActionSpec spec, Srb2ControlBind bind) {
     final dirty = doc.isControlDirty(_controlPlayer, spec.command);
     final cs = Theme.of(context).colorScheme;
+    final extras = bind.extraKeys.take(2).toList();
+    final canAddExtra = widget.game.engine == 'drrr' && extras.length < 2;
+    final chipWidth = extras.isEmpty ? 128.0 : 96.0;
     return Container(
       margin: const EdgeInsets.only(bottom: 5),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -980,15 +983,37 @@ class ConfigSettingsState extends State<ConfigSettings> {
           _keyChipButton(
             keyName: bind.primary,
             placeholder: 'KEY0',
-            onPressed: () => _pickKey(bind, isSecondary: false),
+            width: chipWidth,
+            onPressed: () => _pickKey(bind, slot: 0),
           ),
           const SizedBox(width: 8),
           _keyChipButton(
             keyName: bind.secondary.isEmpty ? 'KEY0' : bind.secondary,
             placeholder: tr('Alt'),
             secondary: true,
-            onPressed: () => _pickKey(bind, isSecondary: true),
+            width: chipWidth,
+            onPressed: () => _pickKey(bind, slot: 1),
           ),
+          for (var i = 0; i < extras.length; i++) ...[
+            const SizedBox(width: 8),
+            _keyChipButton(
+              keyName: extras[i].isEmpty ? 'KEY0' : extras[i],
+              placeholder: '${i + 3}',
+              secondary: true,
+              width: chipWidth,
+              onPressed: () => _pickKey(bind, slot: 2 + i),
+            ),
+          ],
+          if (canAddExtra) ...[
+            const SizedBox(width: 4),
+            IconButton(
+              icon: const Icon(Icons.add, size: 16),
+              padding: EdgeInsets.zero,
+              constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+              tooltip: tr('Add bind'),
+              onPressed: () => _pickKey(bind, slot: 2 + extras.length),
+            ),
+          ],
           if (_schema.gamepadDetectControls.isNotEmpty) ...[
             const SizedBox(width: 6),
             if (_schema.gamepadDetectControls.contains(spec.command.toLowerCase()))
@@ -1010,10 +1035,11 @@ class ConfigSettingsState extends State<ConfigSettings> {
     required String placeholder,
     required VoidCallback onPressed,
     bool secondary = false,
+    double width = 128,
   }) {
     final isEmpty = keyName.isEmpty || keyName == 'KEY0';
     return SizedBox(
-      width: 128,
+      width: width,
       child: OutlinedButton(
         style: OutlinedButton.styleFrom(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
@@ -1134,8 +1160,13 @@ class ConfigSettingsState extends State<ConfigSettings> {
     _applyGamepadBind(bind, picked);
   }
 
-  Future<void> _pickKey(Srb2ControlBind bind, {required bool isSecondary}) async {
-    final current = isSecondary ? bind.secondary : bind.primary;
+  Future<void> _pickKey(Srb2ControlBind bind, {required int slot}) async {
+    final extras = bind.extraKeys;
+    final current = switch (slot) {
+      0 => bind.primary,
+      1 => bind.secondary,
+      _ => slot - 2 < extras.length ? extras[slot - 2] : '',
+    };
     final picked = await showKeyCaptureDialog(
       context,
       game: widget.game,
@@ -1144,12 +1175,22 @@ class ConfigSettingsState extends State<ConfigSettings> {
       currentKey: current,
     );
     if (picked == null || !mounted) return;
-    _setControl(
-      bind.player,
-      bind.command,
-      primary: isSecondary ? null : picked,
-      secondary: isSecondary ? (picked == 'KEY0' ? '' : picked) : null,
-    );
+    if (slot == 0) {
+      _setControl(bind.player, bind.command, primary: picked);
+    } else if (slot == 1) {
+      _setControl(bind.player, bind.command, secondary: picked == 'KEY0' ? '' : picked);
+    } else {
+      final next = List<String>.from(extras);
+      final idx = slot - 2;
+      while (next.length <= idx) {
+        next.add('KEY0');
+      }
+      next[idx] = picked;
+      while (next.isNotEmpty && (next.last.trim().isEmpty || next.last.trim() == 'KEY0')) {
+        next.removeLast();
+      }
+      _setControl(bind.player, bind.command, extraKeys: next);
+    }
   }
 
   // ==================== Сабвкладка «Все переменные» ====================

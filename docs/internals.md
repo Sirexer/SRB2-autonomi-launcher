@@ -279,8 +279,9 @@ an 8 KiB tail of each `.lmp` are read during scanning.
   next start. An existing `pointer.txt` is kept.
 - **Linux**: the new AppImage is downloaded next to the old one
   (`$APPIMAGE.new`) and renamed over it.
-- Then `antd` is stopped, the launcher is started with `--new-instance` and
-  the old one quits.
+- Then `antd` is stopped, the launcher is started with
+  `--wait-single-instance` (so single-instance protection stays active once the
+  old process exits) and the old one quits.
 
 ## One launcher at a time
 
