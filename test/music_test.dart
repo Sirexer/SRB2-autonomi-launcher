@@ -351,6 +351,36 @@ void main() {
     } finally {
       again.close();
     }
+    // Потоковый рендер SoundFont MIDI (MUS/MID) отдаёт заголовок и те же PCM-байты по частям.
+    final sfStream = await NativeMusic.startStream(fakeMidi(), MusicFormat.midi, path);
+    expect(sfStream.sampleRate, MidiRenderer.sampleRate);
+    expect(sfStream.channels, 2);
+    expect(sfStream.loopMs, 0);
+    final sfPcm = BytesBuilder(copy: false);
+    var sfChunks = 0;
+    await for (final c in sfStream.chunks) {
+      sfChunks++;
+      sfPcm.add(c);
+    }
+    expect(sfChunks, greaterThan(1));
+    expect(await sfStream.totalFrames, sfPcm.length ~/ 4);
+    expect(sfPcm.toBytes(), Uint8List.sublistView(wav, 44));
+
+    // Потоковый рендер со встроенным синтезатором (sf2 == null) и MUS.
+    final simpleWav = MidiRenderer.renderToWav(fakeMidi(), null);
+    final simpleStream = await NativeMusic.startStream(fakeMidi(), MusicFormat.mus, null);
+    final simplePcm = BytesBuilder(copy: false);
+    await for (final c in simpleStream.chunks) {
+      simplePcm.add(c);
+    }
+    expect(simplePcm.toBytes(), Uint8List.sublistView(simpleWav, 44));
+
+    // Отсутствующий SoundFont даёт ошибку без зависания потока.
+    await expectLater(
+      NativeMusic.startStream(fakeMidi(), MusicFormat.midi, p.join(dir.path, 'missing.sf2')),
+      throwsA(anything),
+    );
+
     // Не SoundFont — понятная ошибка, а не зависание.
     await expectLater(
       MidiRenderer.renderToWavInBackground(fakeMidi(), p.join(dir.path, 'missing.sf2')),
@@ -739,5 +769,23 @@ void main() {
     expect(wbd.getUint32(24, Endian.little), 48000); // 48 kHz
     // 2 * 960 (20 ms frames) - 312 pre-skip = 1608 stereo frames.
     expect((wav.length - 44) ~/ 4, 1608);
+
+    // Потоковый декод через startStream отдаёт те же PCM-данные порциями.
+    final stream = await NativeMusic.startStream(opusBytes, MusicFormat.opus, lib);
+    expect(stream.sampleRate, 48000);
+    expect(stream.channels, 2);
+    expect(stream.loopMs, 0);
+    final streamPcm = BytesBuilder(copy: false);
+    await for (final chunk in stream.chunks) {
+      streamPcm.add(chunk);
+    }
+    final streamedFrames = await stream.totalFrames;
+    expect(streamedFrames, 1608);
+    expect(streamPcm.toBytes(), Uint8List.sublistView(wav, 44));
+
+    // Отмена потока startStream (например, при быстром переключении трека) завершает totalFrames без зависания.
+    final cancelledStream = await NativeMusic.startStream(opusBytes, MusicFormat.opus, lib);
+    cancelledStream.cancel();
+    await expectLater(cancelledStream.totalFrames, throwsA(isA<Object>()));
   });
 }

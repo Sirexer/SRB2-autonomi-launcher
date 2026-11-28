@@ -552,17 +552,80 @@ class MidiRenderer {
     return wav(pcm, sampleRate, 2);
   }
 
-  static Int16List render(MidiFile file, SoundFont? font, {void Function(double progress)? onProgress}) {
+  /// Потоковый рендер MIDI/MUS (внешний SoundFont или встроенный синтезатор):
+  /// сначала отдаёт заголовок, затем порции 16-битного стерео PCM.
+  static int renderStream(
+    Uint8List midi,
+    String? sf2, {
+    required void Function(int rate, int channels, int estFrames, int loopMs) onHeader,
+    required void Function(Uint8List pcm) onChunk,
+    void Function(double progress)? onProgress,
+  }) {
+    final file = MidiFile.parse(midi);
+    final font = sf2 == null ? null : SoundFont.load(sf2);
+    try {
+      return renderChunks(file, font, onHeader: onHeader, onChunk: onChunk, onProgress: onProgress);
+    } finally {
+      font?.close();
+    }
+  }
+
+  static int totalFrames(MidiFile file) {
     const tail = 2.0; // хвост на затухание
-    final total = ((file.duration + tail) * sampleRate).ceil();
-    final out = Float32List(total * 2);
+    return ((math.max(0.0, file.duration) + tail) * sampleRate).ceil();
+  }
+
+  static Int16List render(MidiFile file, SoundFont? font, {void Function(double progress)? onProgress}) {
+    final total = totalFrames(file);
+    final pcm = Int16List(total * 2);
+    final outBytes = pcm.buffer.asUint8List();
+    var outByte = 0;
+    renderChunks(
+      file,
+      font,
+      onChunk: (chunk) {
+        outBytes.setRange(outByte, outByte + chunk.length, chunk);
+        outByte += chunk.length;
+      },
+      onProgress: onProgress,
+    );
+    return pcm;
+  }
+
+  static int renderChunks(
+    MidiFile file,
+    SoundFont? font, {
+    void Function(int rate, int channels, int estFrames, int loopMs)? onHeader,
+    required void Function(Uint8List pcm) onChunk,
+    void Function(double progress)? onProgress,
+    int chunkFrames = 8192,
+  }) {
+    final total = totalFrames(file);
+    onHeader?.call(sampleRate, 2, total, 0);
+    final chunk = Float32List(chunkFrames * 2);
     final channels = List.generate(16, (_) => _Channel());
     final voices = <_Voice>[];
     final rng = math.Random(1);
     var ei = 0;
+    var chunkOff = 0;
     const block = 64;
     // Прогресс — примерно каждый процент.
     final every = math.max(1, total ~/ block ~/ 100);
+
+    void flushChunk() {
+      if (chunkOff == 0) return;
+      final samples = chunkOff * 2;
+      // Нормализация мягким ограничителем.
+      final pcm = Int16List(samples);
+      for (var i = 0; i < samples; i++) {
+        final x = chunk[i] * 0.6;
+        final y = x / (1 + x.abs()); // мягкий клиппинг
+        pcm[i] = (y * 32767).round().clamp(-32768, 32767);
+      }
+      onChunk(pcm.buffer.asUint8List());
+      chunk.fillRange(0, samples, 0);
+      chunkOff = 0;
+    }
 
     for (var start = 0, b = 0; start < total; start += block, b++) {
       if (onProgress != null && b % every == 0) onProgress(start / total);
@@ -576,22 +639,18 @@ class MidiRenderer {
         final chGain = ch.volume * ch.volume * ch.expression; // громкость — квадратичная кривая
         final bendRatio = ch.bend == 0 ? 1.0 : math.pow(2, ch.bend * 2 / 12).toDouble();
         if (v.zone != null) {
-          _renderSf2(v, out, start, n, chGain, ch.pan, bendRatio);
+          _renderSf2(v, chunk, chunkOff, n, chGain, ch.pan, bendRatio);
         } else {
-          _renderSimple(v, out, start, n, chGain, ch.pan, bendRatio, rng);
+          _renderSimple(v, chunk, chunkOff, n, chGain, ch.pan, bendRatio, rng);
         }
       }
       voices.removeWhere((v) => v.level < 0.0001 && v.releaseAge >= 0 && v.releaseAge > 0.02);
+      chunkOff += n;
+      if (chunkOff + block > chunkFrames || start + n >= total) {
+        flushChunk();
+      }
     }
-
-    // Нормализация мягким ограничителем.
-    final pcm = Int16List(out.length);
-    for (var i = 0; i < out.length; i++) {
-      final x = out[i] * 0.6;
-      final y = x / (1 + x.abs()); // мягкий клиппинг
-      pcm[i] = (y * 32767).round().clamp(-32768, 32767);
-    }
-    return pcm;
+    return total;
   }
 
   static void _apply(MidiEvent e, List<_Channel> channels, List<_Voice> voices, SoundFont? font) {
@@ -847,10 +906,9 @@ class MidiRenderer {
     v.level = e1;
   }
 
-  /// PCM 16 бит → WAV.
-  static Uint8List wav(Int16List pcm, int rate, int channels) {
-    final dataLen = pcm.length * 2;
-    final b = ByteData(44 + dataLen);
+  /// Заголовок 16-битного PCM WAV (44 байта).
+  static Uint8List wavHeader(int dataLen, int rate, int channels) {
+    final b = ByteData(44);
     void str(int at, String s) {
       for (var i = 0; i < 4; i++) {
         b.setUint8(at + i, s.codeUnitAt(i));
@@ -870,7 +928,14 @@ class MidiRenderer {
     b.setUint16(34, 16, Endian.little);
     str(36, 'data');
     b.setUint32(40, dataLen, Endian.little);
-    final bytes = b.buffer.asUint8List();
+    return b.buffer.asUint8List();
+  }
+
+  /// PCM 16 бит → WAV.
+  static Uint8List wav(Int16List pcm, int rate, int channels) {
+    final dataLen = pcm.length * 2;
+    final bytes = Uint8List(44 + dataLen);
+    bytes.setRange(0, 44, wavHeader(dataLen, rate, channels));
     bytes.setRange(44, 44 + dataLen, pcm.buffer.asUint8List(pcm.offsetInBytes, dataLen));
     return bytes;
   }

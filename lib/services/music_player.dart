@@ -128,6 +128,9 @@ class MusicPlayer extends ChangeNotifier {
 
   AudioSource? _source;
   SoundHandle? _handle;
+  void Function()? _cancelStream;
+  bool _isBufferStream = false;
+  Duration? _pendingSeek;
 
   /// MIDI на устройство системы (вместо [_handle]).
   MidiDevicePlayback? _midi;
@@ -762,14 +765,15 @@ class MusicPlayer extends ChangeNotifier {
       final soloud = SoLoud.instance;
       AudioSource source;
       if (data.format.isRendered) {
-        final rendered = await _rendered(t, data, token);
-        if (rendered == null || token != _token) return;
-        final (path, bytes, loopAt) = rendered;
-        // Петля из файла (VGM); у MIDI и модулей — с начала.
-        if (loopAt != null) loopStart = loopAt;
-        source = path != null
-            ? await soloud.loadFile(path, mode: LoadMode.disk)
-            : await soloud.loadMem('${t.key}#$subtrack.wav', bytes!, mode: LoadMode.disk);
+        final (dir, wavFile, loopFile) = await _renderCacheTargets(t, data.format, subtrack);
+        final cached = await _readCachedWav(wavFile, loopFile);
+        if (cached != null) {
+          if (cached.$2 != null) loopStart = cached.$2;
+          source = await soloud.loadFile(cached.$1, mode: LoadMode.disk);
+        } else {
+          await _playStreamed(t, data, subtrack, token, from, dir, wavFile, loopFile);
+          return;
+        }
       } else {
         try {
           source = await soloud.loadMem('${t.key}.${data.format.extension}', data.bytes, mode: LoadMode.disk);
@@ -841,6 +845,372 @@ class MusicPlayer extends ChangeNotifier {
         cancelled: () => token != _token);
   }
 
+  static Channels _soloudChannels(int count) => switch (count) {
+        1 => Channels.mono,
+        4 => Channels.quad,
+        6 => Channels.surround51,
+        8 => Channels.dolby71,
+        _ => Channels.stereo,
+      };
+
+  Future<(Directory, File, File)> _renderCacheTargets(MusicTrack t, MusicFormat format, int subtrack,
+      {bool vorbis = false}) async {
+    final font = format.isSynth ? (sf2Path == null ? 'builtin' : await _stamp(sf2Path!)) : '';
+    final key = md5
+        .convert(utf8.encode(
+            '$_renderCacheVersion|${_stamps[t.file] ?? t.file}|${t.entry}|${format.name}|$font|$subtrack${vorbis ? '|vorbisfile' : ''}'))
+        .toString();
+    final dir = await _renderDir();
+    return (dir, File(p.join(dir.path, '$key.wav')), File(p.join(dir.path, '$key.loop')));
+  }
+
+  Future<(String, Duration?)?> _readCachedWav(File wavFile, File loopFile) async {
+    try {
+      if (await wavFile.exists()) {
+        final loopMs = await loopFile.exists() ? int.tryParse(await loopFile.readAsString()) : null;
+        wavFile.setLastModified(DateTime.now()).ignore(); // недавно нужный — удалится последним
+        return (wavFile.path, loopMs == null ? null : Duration(milliseconds: loopMs));
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Потоковое воспроизведение MIDI/MUS (SoundFont/синтез), Opus, модулей
+  /// (libopenmpt) и приставок (libgme): играет сразу после первой порции PCM,
+  /// параллельно сохраняя WAV в кэш.
+  Future<void> _playStreamed(
+    MusicTrack t,
+    MusicData data,
+    int subtrack,
+    int token,
+    Duration from,
+    Directory dir,
+    File wavFile,
+    File loopFile,
+  ) async {
+    final format = data.format;
+    final String? libPath;
+    if (format.isSynth) {
+      libPath = sf2Path;
+    } else if (format == MusicFormat.opus) {
+      libPath = NativeMusic.findOpus(libraryDirs);
+      if (libPath == null) {
+        throw UnsupportedError('Opus music is decoded by libopus, and it was not found. It comes with the launcher '
+            'for Windows; on Linux install the libopus0 package.');
+      }
+    } else {
+      final lib = NativeMusic.libraryFor(format);
+      libPath = NativeMusic.find(lib, libraryDirs);
+      if (libPath == null) {
+        throw UnsupportedError(lib == NativeLib.openmpt
+            ? 'Tracker modules are played by libopenmpt, and it was not found. It comes with SRB2 for Windows: '
+                'put libopenmpt.dll next to the game or the launcher. On Linux install the libopenmpt0 package.'
+            : 'This format is played by libgme (Game Music Emu), and it was not found. It comes with SRB2 for '
+                'Windows: put libgme.dll next to the game or the launcher. On Linux install the libgme0 package.');
+      }
+    }
+
+    final stream = await NativeMusic.startStream(data.bytes, format, libPath, subtrack: subtrack);
+    if (token != _token) {
+      stream.cancel();
+      return;
+    }
+    if (stream.loopMs > 0) loopStart = Duration(milliseconds: stream.loopMs);
+    final estDur = Duration(microseconds: stream.estimatedFrames * 1000000 ~/ stream.sampleRate);
+    length = estDur > Duration.zero ? estDur : (t.duration ?? Duration.zero);
+
+    final soloud = SoLoud.instance;
+    final source = soloud.setBufferStream(
+      sampleRate: stream.sampleRate,
+      channels: _soloudChannels(stream.channels),
+      format: BufferType.s16le,
+      bufferingType: BufferingType.preserved,
+      bufferingTimeNeeds: 0.2,
+      maxBufferSizeDuration: Duration(seconds: math.max(30, (stream.estimatedFrames / stream.sampleRate).ceil() + 30)),
+    );
+
+    final pcmChunks = <Uint8List>[];
+    var pcmByteLen = 0;
+    var started = false;
+    var cancelled = false;
+    var streamEnded = false;
+    Future<void>? startFuture;
+    final firstReady = Completer<void>();
+    late StreamSubscription<Uint8List> sub;
+
+    void cancelAll() {
+      if (cancelled) return;
+      cancelled = true;
+      sub.cancel();
+      stream.cancel();
+      // Всегда завершаем ожидание, чтобы play() не застрял на loading при отмене/переключении.
+      if (!firstReady.isCompleted) firstReady.completeError(const RenderCancelled());
+    }
+
+    _cancelStream = cancelAll;
+    _isBufferStream = true;
+    _pendingSeek = from > Duration.zero ? from : null;
+    if (_pendingSeek != null) position = _pendingSeek!;
+
+    Future<void> beginPlayback() async {
+      if (cancelled || token != _token) return;
+      _source = source;
+      _isBufferStream = true;
+      // Никогда не включаем loopingStartAt/seek на BufferStream — в flutter_soloud
+      // BufferStreamInstance::seek вызывает deadlock/crash (0xc0000409); оба переносим на WavStream.
+      final h = await soloud.play(
+        source,
+        volume: volume,
+        paused: paused || _pendingSeek != null,
+        looping: false,
+      );
+      if (cancelled || token != _token || !identical(_source, source)) {
+        try {
+          await soloud.stop(h);
+        } catch (_) {}
+        if (!firstReady.isCompleted) firstReady.completeError(const RenderCancelled());
+        return;
+      }
+      _handle = h;
+      if (_pendingSeek != null) {
+        // Пока soloud.play ждал запуска, пользователь мог уже перемотать — ставим на паузу до перехода на WavStream.
+        if (!paused) soloud.setPause(h, true);
+        position = _pendingSeek!;
+      }
+      loading = false;
+      renderProgress = null;
+      _startTimer();
+      MediaKeys.enable(_onMediaKey);
+      notifyListeners();
+      if (!firstReady.isCompleted) firstReady.complete();
+    }
+
+    sub = stream.chunks.listen(
+      (chunk) {
+        if (cancelled || token != _token) return;
+        pcmChunks.add(chunk);
+        pcmByteLen += chunk.length;
+        if (!streamEnded) {
+          try {
+            soloud.addAudioDataStream(source, chunk);
+          } catch (_) {
+            streamEnded = true;
+          }
+        }
+        if (!started) {
+          started = true;
+          startFuture = beginPlayback();
+        }
+      },
+      onError: (Object e, StackTrace st) {
+        if (cancelled || token != _token) {
+          if (!firstReady.isCompleted) firstReady.completeError(const RenderCancelled());
+          return;
+        }
+        if (!firstReady.isCompleted) {
+          firstReady.completeError(e, st);
+        } else if (identical(_source, source)) {
+          _stopCurrent();
+          error = e is UnsupportedError ? e.message ?? '$e' : '$e';
+          loading = false;
+          notifyListeners();
+        }
+      },
+      onDone: () async {
+        if (startFuture != null) await startFuture;
+        if (cancelled || token != _token) {
+          if (!firstReady.isCompleted) firstReady.completeError(const RenderCancelled());
+          return;
+        }
+        if (started && !identical(_source, source)) {
+          if (!firstReady.isCompleted) firstReady.complete();
+          return;
+        }
+        try {
+          if (!streamEnded) {
+            try {
+              soloud.setDataIsEnded(source);
+            } catch (_) {}
+            streamEnded = true;
+          }
+          if (pcmByteLen == 0) {
+            throw StateError('No audio frames decoded for ${t.file}');
+          }
+          final exactDur = Duration(
+              microseconds: (pcmByteLen ~/ (2 * stream.channels)) * 1000000 ~/ stream.sampleRate);
+          if (exactDur > Duration.zero && exactDur != length) length = exactDur;
+
+          // Записываем WAV в кэш и сразу переводим голос на WavStream (на нём seek и петля безопасны).
+          final savedPath = await _saveStreamedCache(
+              dir, wavFile, loopFile, pcmChunks, pcmByteLen, stream.sampleRate, stream.channels, stream.loopMs);
+          if (cancelled || token != _token) {
+            if (!firstReady.isCompleted) firstReady.completeError(const RenderCancelled());
+            return;
+          }
+
+          final AudioSource wavSource;
+          if (savedPath != null) {
+            wavSource = await soloud.loadFile(savedPath, mode: LoadMode.disk);
+          } else {
+            final out = BytesBuilder(copy: false);
+            out.add(MidiRenderer.wavHeader(pcmByteLen, stream.sampleRate, stream.channels));
+            for (final c in pcmChunks) {
+              out.add(c);
+            }
+            wavSource = await soloud.loadMem('${t.key}#$subtrack.wav', out.toBytes(), mode: LoadMode.disk);
+          }
+          if (cancelled || token != _token) {
+            try {
+              await soloud.disposeSource(wavSource);
+            } catch (_) {}
+            if (!firstReady.isCompleted) firstReady.completeError(const RenderCancelled());
+            return;
+          }
+
+          final oldHandle = _handle;
+          final oldSource = _source;
+          final seekTarget = _pendingSeek;
+          _pendingSeek = null;
+
+          final alreadyFinished = started &&
+              !loop &&
+              seekTarget == null &&
+              !paused &&
+              oldHandle != null &&
+              !soloud.getIsValidVoiceHandle(oldHandle);
+
+          if (identical(_cancelStream, cancelAll)) _cancelStream = null;
+          _isBufferStream = false;
+
+          if (alreadyFinished) {
+            try {
+              await soloud.disposeSource(wavSource);
+            } catch (_) {}
+            if (!firstReady.isCompleted) firstReady.complete();
+            return;
+          }
+
+          var resumeAt = seekTarget ??
+              (paused
+                  ? position
+                  : (oldHandle != null && soloud.getIsValidVoiceHandle(oldHandle)
+                      ? soloud.getPosition(oldHandle)
+                      : Duration.zero));
+          if (resumeAt < Duration.zero) resumeAt = Duration.zero;
+          if (length > Duration.zero && resumeAt > length) resumeAt = length;
+
+          if (oldHandle != null) {
+            try {
+              await soloud.stop(oldHandle);
+            } catch (_) {}
+          }
+          if (identical(oldSource, source)) {
+            try {
+              await soloud.disposeSource(source);
+            } catch (_) {}
+          }
+          if (cancelled || token != _token) {
+            try {
+              await soloud.disposeSource(wavSource);
+            } catch (_) {}
+            if (!firstReady.isCompleted) firstReady.completeError(const RenderCancelled());
+            return;
+          }
+
+          _source = wavSource;
+          final wavLen = soloud.getLength(wavSource);
+          if (wavLen > Duration.zero) length = wavLen;
+          if (resumeAt > length) resumeAt = length;
+
+          final newHandle = await soloud.play(
+            wavSource,
+            volume: volume,
+            paused: paused,
+            looping: loop,
+            loopingStartAt: _loopPointFor(format),
+          );
+          if (cancelled || token != _token) {
+            try {
+              await soloud.stop(newHandle);
+            } catch (_) {}
+            if (!firstReady.isCompleted) firstReady.completeError(const RenderCancelled());
+            return;
+          }
+          _handle = newHandle;
+          if (resumeAt > Duration.zero && resumeAt < length) {
+            soloud.seek(newHandle, resumeAt);
+          }
+          position = resumeAt;
+          loading = false;
+          renderProgress = null;
+          _startTimer();
+          MediaKeys.enable(_onMediaKey);
+          notifyListeners();
+          if (!firstReady.isCompleted) firstReady.complete();
+        } catch (e, st) {
+          if (!firstReady.isCompleted) {
+            firstReady.completeError(e, st);
+          } else if (!cancelled && token == _token && identical(_source, source)) {
+            await _stopCurrent();
+            error = e is UnsupportedError ? e.message ?? '$e' : '$e';
+            loading = false;
+            notifyListeners();
+          }
+        }
+      },
+      cancelOnError: true,
+    );
+
+    try {
+      await firstReady.future;
+    } catch (_) {
+      cancelAll();
+      if (identical(_cancelStream, cancelAll)) _cancelStream = null;
+      _isBufferStream = false;
+      _pendingSeek = null;
+      if (!identical(_source, source)) {
+        try {
+          await soloud.disposeSource(source);
+        } catch (_) {}
+      }
+      rethrow;
+    }
+  }
+
+  Future<String?> _saveStreamedCache(
+    Directory dir,
+    File wavFile,
+    File loopFile,
+    List<Uint8List> chunks,
+    int pcmByteLen,
+    int sampleRate,
+    int channels,
+    int loopMs,
+  ) async {
+    final part = File('${wavFile.path}.part');
+    try {
+      final raf = await part.open(mode: FileMode.write);
+      try {
+        await raf.writeFrom(MidiRenderer.wavHeader(pcmByteLen, sampleRate, channels));
+        for (final c in chunks) {
+          await raf.writeFrom(c);
+        }
+        await raf.flush();
+      } finally {
+        await raf.close();
+      }
+      await part.rename(wavFile.path);
+      if (loopMs > 0) await loopFile.writeAsString('$loopMs');
+      await _pruneRendered(dir);
+      return wavFile.path;
+    } catch (_) {
+      try {
+        if (await part.exists()) await part.delete();
+      } catch (_) {}
+      return null;
+    }
+  }
+
   /// WAV трека из кэша на диске или рендером (для проигрывания и экспорта).
   Future<(String?, Uint8List?, Duration?)?> _renderWav(
     MusicTrack t,
@@ -852,20 +1222,9 @@ class MusicPlayer extends ChangeNotifier {
     bool Function()? cancelled,
   }) async {
     final format = data.format;
-    final font = format.isSynth ? (sf2Path == null ? 'builtin' : await _stamp(sf2Path!)) : '';
-    final key = md5
-        .convert(utf8.encode(
-            '$_renderCacheVersion|${_stamps[t.file] ?? t.file}|${t.entry}|${format.name}|$font|$subtrack${vorbis ? '|vorbisfile' : ''}'))
-        .toString();
-    final dir = await _renderDir();
-    final wavFile = File(p.join(dir.path, '$key.wav')), loopFile = File(p.join(dir.path, '$key.loop'));
-    try {
-      if (await wavFile.exists()) {
-        final loopMs = await loopFile.exists() ? int.tryParse(await loopFile.readAsString()) : null;
-        wavFile.setLastModified(DateTime.now()).ignore(); // недавно нужный — удалится последним
-        return (wavFile.path, null, loopMs == null ? null : Duration(milliseconds: loopMs));
-      }
-    } catch (_) {}
+    final (dir, wavFile, loopFile) = await _renderCacheTargets(t, format, subtrack, vorbis: vorbis);
+    final cached = await _readCachedWav(wavFile, loopFile);
+    if (cached != null) return (cached.$1, null, cached.$2);
     if (cancelled?.call() ?? false) return null;
     void progress(double x) => onProgress?.call(x);
     onStart?.call();
@@ -990,12 +1349,13 @@ class MusicPlayer extends ChangeNotifier {
     if (h == null) return;
     final soloud = SoLoud.instance;
     if (!soloud.getIsValidVoiceHandle(h)) {
+      if (_isBufferStream && (_pendingSeek != null || loop)) return;
       // Трек доиграл (без петли) — следующий или конец списка.
       _handle = null;
       _trackEnded();
       return;
     }
-    if (AppActivity.visible.value) position = soloud.getPosition(h);
+    if (_pendingSeek == null && AppActivity.visible.value) position = soloud.getPosition(h);
   }
 
   /// Трек доиграл (без петли) — следующий или конец списка.
@@ -1053,6 +1413,10 @@ class MusicPlayer extends ChangeNotifier {
 
   Future<void> _stopCurrent() async {
     _timer?.cancel();
+    _cancelStream?.call();
+    _cancelStream = null;
+    _isBufferStream = false;
+    _pendingSeek = null;
     final h = _handle, s = _source, m = _midi;
     _timer = null;
     _handle = null;
@@ -1131,9 +1495,9 @@ class MusicPlayer extends ChangeNotifier {
     }
     paused = !paused;
     final soloud = SoLoud.instance;
-    soloud.setPause(h, paused);
+    soloud.setPause(h, paused || (_isBufferStream && _pendingSeek != null));
     if (paused) {
-      position = soloud.getPosition(h);
+      if (_pendingSeek == null) position = soloud.getPosition(h);
       _scheduleSleep();
     } else {
       _cancelSleep();
@@ -1152,10 +1516,23 @@ class MusicPlayer extends ChangeNotifier {
       return;
     }
     if (h == null) {
-      // На паузе, а движок уснул: «Играть» продолжит с нового места.
-      if (current != null && paused) position = clamped;
+      // На паузе (двигатель уснул) или во время старта потока — применим позицию позже.
+      if (current != null && (paused || _isBufferStream)) {
+        if (_isBufferStream) _pendingSeek = clamped;
+        position = clamped;
+        notifyListeners();
+      }
       return;
     }
+    if (_isBufferStream) {
+      // Не вызываем SoLoud.seek на BufferStream: ставим поток на паузу до перехода на WavStream.
+      _pendingSeek = clamped;
+      position = clamped;
+      if (!paused) SoLoud.instance.setPause(h, true);
+      notifyListeners();
+      return;
+    }
+    _pendingSeek = null;
     SoLoud.instance.seek(h, clamped);
     position = clamped;
     notifyListeners();
@@ -1173,7 +1550,7 @@ class MusicPlayer extends ChangeNotifier {
     repeat = r;
     _midi?.setLoop(loop);
     final h = _handle;
-    if (h != null) {
+    if (h != null && !_isBufferStream) {
       SoLoud.instance.setLooping(h, loop);
       if (loop) SoLoud.instance.setLoopPoint(h, _loopPointFor(currentFormat ?? MusicFormat.unknown));
     }

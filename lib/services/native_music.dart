@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
@@ -19,6 +20,28 @@ enum NativeLib { openmpt, gme }
 
 /// Отрисованный трек: WAV и начало петли (у VGM — из файла).
 typedef RenderedMusic = (Uint8List wav, Duration? loopStart);
+
+/// Поток декодированного 16-битного PCM из фонового изолята: заголовок приходит
+/// сразу после открытия файла, затем идут порции PCM для мгновенного старта.
+class NativeAudioStream {
+  final int sampleRate;
+  final int channels;
+  final int estimatedFrames;
+  final int loopMs;
+  final Stream<Uint8List> chunks;
+  final Future<int> totalFrames;
+  final void Function() cancel;
+
+  const NativeAudioStream({
+    required this.sampleRate,
+    required this.channels,
+    required this.estimatedFrames,
+    required this.loopMs,
+    required this.chunks,
+    required this.totalFrames,
+    required this.cancel,
+  });
+}
 
 class NativeMusic {
   NativeMusic._();
@@ -124,9 +147,159 @@ class NativeMusic {
     final (data, format, library, subtrack) = job.input as (TransferableTypedData, MusicFormat, String, int);
     final bytes = data.materialize().asUint8List();
     final lib = _open(library) ?? (throw StateError('Cannot load $library'));
-    final (pcm, loopMs) =
-        format.isTracker ? _renderOpenmpt(lib, bytes, job.progress) : _renderGme(lib, bytes, job.progress, subtrack);
-    job.done((TransferableTypedData.fromList([MidiRenderer.wav(pcm, rate, 2)]), loopMs));
+    var sampleRate = rate, channels = 2, loopMs = 0;
+    final out = BytesBuilder(copy: false);
+    _decodeAny(
+      lib,
+      bytes,
+      format,
+      subtrack,
+      onHeader: (r, ch, _, loop) {
+        sampleRate = r;
+        channels = ch;
+        loopMs = loop;
+      },
+      onChunk: out.add,
+      onProgress: job.progress,
+    );
+    final pcmBytes = out.takeBytes();
+    final wav = Uint8List(44 + pcmBytes.length);
+    wav.setRange(0, 44, MidiRenderer.wavHeader(pcmBytes.length, sampleRate, channels));
+    wav.setRange(44, wav.length, pcmBytes);
+    job.done((TransferableTypedData.fromList([wav]), loopMs));
+  }
+
+  /// Запускает потоковое декодирование/рендер [bytes] (MIDI/MUS через SoundFont
+  /// или встроенный синтез, Opus, модули libopenmpt, приставки libgme)
+  /// в отдельном изоляте и возвращает заголовок + поток PCM-чанков.
+  static Future<NativeAudioStream> startStream(
+    Uint8List bytes,
+    MusicFormat format,
+    String? library, {
+    int subtrack = 0,
+  }) async {
+    final port = ReceivePort();
+    final header = Completer<(int, int, int, int)>();
+    final total = Completer<int>();
+    final chunks = StreamController<Uint8List>();
+    Isolate? isolate;
+    var cancelled = false;
+    var returned = false;
+
+    void failStreams(Object ex) {
+      if (returned) {
+        if (!total.isCompleted) total.completeError(ex);
+        if (!chunks.isClosed) chunks.addError(ex);
+      }
+      if (!chunks.isClosed) chunks.close();
+    }
+
+    void cancel() {
+      if (cancelled) return;
+      cancelled = true;
+      isolate?.kill(priority: Isolate.immediate);
+      isolate = null;
+      if (!header.isCompleted) header.completeError(const RenderCancelled());
+      failStreams(const RenderCancelled());
+      port.close();
+    }
+
+    port.listen((msg) {
+      if (cancelled) return;
+      switch (msg) {
+        case ('h', final int sr, final int ch, final int est, final int loop):
+          if (!header.isCompleted) header.complete((sr, ch, est, loop));
+        case ('c', final TransferableTypedData data):
+          if (!chunks.isClosed) chunks.add(data.materialize().asUint8List());
+        case ('d', final int frames):
+          if (!total.isCompleted) total.complete(frames);
+          if (!chunks.isClosed) chunks.close();
+          isolate?.kill(priority: Isolate.immediate);
+          isolate = null;
+          port.close();
+        case ('e', final String err):
+          final ex = FormatException(err);
+          if (!header.isCompleted) header.completeError(ex);
+          failStreams(ex);
+          isolate?.kill(priority: Isolate.immediate);
+          isolate = null;
+          port.close();
+        case final List list:
+          final ex = FormatException(list.isEmpty ? 'Stream failed' : '${list.first}');
+          if (!header.isCompleted) header.completeError(ex);
+          failStreams(ex);
+          isolate?.kill(priority: Isolate.immediate);
+          isolate = null;
+          port.close();
+        case null:
+          if (!total.isCompleted) {
+            final ex = StateError('Stream stopped');
+            if (!header.isCompleted) header.completeError(ex);
+            failStreams(ex);
+          }
+          port.close();
+      }
+    });
+
+    try {
+      isolate = await Isolate.spawn(
+        _streamEntry,
+        (TransferableTypedData.fromList([bytes]), format, library, subtrack, port.sendPort),
+        onError: port.sendPort,
+        onExit: port.sendPort,
+      );
+      final (sr, ch, est, loop) = await header.future;
+      returned = true;
+      return NativeAudioStream(
+        sampleRate: sr,
+        channels: ch,
+        estimatedFrames: est,
+        loopMs: loop,
+        chunks: chunks.stream,
+        totalFrames: total.future,
+        cancel: cancel,
+      );
+    } catch (_) {
+      cancel();
+      rethrow;
+    }
+  }
+
+  static void _streamEntry((TransferableTypedData, MusicFormat, String?, int, SendPort) init) {
+    final (data, format, library, subtrack, port) = init;
+    try {
+      final bytes = data.materialize().asUint8List();
+      void sendHeader(int sr, int ch, int est, int loop) => port.send(('h', sr, ch, est, loop));
+      void sendChunk(Uint8List pcm) => port.send(('c', TransferableTypedData.fromList([pcm])));
+      final int total;
+      if (format.isSynth) {
+        total = MidiRenderer.renderStream(bytes, library, onHeader: sendHeader, onChunk: sendChunk);
+      } else {
+        final lib = _open(library!) ?? (throw StateError('Cannot load $library'));
+        total = _decodeAny(lib, bytes, format, subtrack, onHeader: sendHeader, onChunk: sendChunk);
+      }
+      port.send(('d', total));
+    } catch (e) {
+      port.send(('e', '$e'));
+    }
+  }
+
+  static int _decodeAny(
+    DynamicLibrary lib,
+    Uint8List bytes,
+    MusicFormat format,
+    int subtrack, {
+    required void Function(int rate, int channels, int estFrames, int loopMs) onHeader,
+    required void Function(Uint8List pcm) onChunk,
+    void Function(double)? onProgress,
+  }) {
+    if (format == MusicFormat.opus) {
+      return _decodeOpus(lib, bytes, onHeader: onHeader, onChunk: onChunk, onProgress: onProgress);
+    }
+    if (format.isTracker) {
+      return _decodeOpenmpt(lib, bytes, onHeader: onHeader, onChunk: onChunk, onProgress: onProgress);
+    }
+    return _decodeGme(lib, bytes, subtrack, onHeader: onHeader, onChunk: onChunk, onProgress: onProgress);
   }
 
   // ---- libvorbisfile: OGG, которые не открывает stb_vorbis ----
@@ -240,6 +413,32 @@ class NativeMusic {
     final (data, library) = job.input as (TransferableTypedData, String);
     final bytes = data.materialize().asUint8List();
     final lib = _open(library) ?? (throw StateError('Cannot load $library'));
+    var sampleRate = 48000, channels = 2;
+    final out = BytesBuilder(copy: false);
+    _decodeOpus(
+      lib,
+      bytes,
+      onHeader: (r, ch, _, _) {
+        sampleRate = r;
+        channels = ch;
+      },
+      onChunk: out.add,
+      onProgress: job.progress,
+    );
+    final pcmBytes = out.takeBytes();
+    final wav = Uint8List(44 + pcmBytes.length);
+    wav.setRange(0, 44, MidiRenderer.wavHeader(pcmBytes.length, sampleRate, channels));
+    wav.setRange(44, wav.length, pcmBytes);
+    job.done(TransferableTypedData.fromList([wav]));
+  }
+
+  static int _decodeOpus(
+    DynamicLibrary lib,
+    Uint8List bytes, {
+    required void Function(int rate, int channels, int estFrames, int loopMs) onHeader,
+    required void Function(Uint8List pcm) onChunk,
+    void Function(double)? onProgress,
+  }) {
     final packets = extractOggPackets(bytes);
     if (packets.isEmpty) throw const FormatException('libopus: empty Ogg stream');
 
@@ -264,6 +463,12 @@ class NativeMusic {
     final mappingFamily = head[18];
     const sampleRate = 48000;
     const maxFrameSize = 5760; // макс. кадр Opus: 120 мс при 48 кГц
+
+    final initialPreSkip = preSkip;
+    final lastGranule = packets.last.granule;
+    final maxFrames = _maxSeconds * sampleRate;
+    final estFrames = lastGranule > initialPreSkip ? math.min(lastGranule - initialPreSkip, maxFrames) : maxFrames;
+    onHeader(sampleRate, channels, estFrames, 0);
 
     final errPtr = calloc<Int32>();
     Pointer<Void> dec = nullptr;
@@ -314,11 +519,10 @@ class NativeMusic {
           ? 2 // OpusTags
           : 1;
       final audioPackets = packets.length - audioStart;
-      final out = BytesBuilder(copy: true);
+      final chunkBuf = BytesBuilder(copy: false);
       final gainScale = outputGainQ78 == 0 ? 1.0 : math.pow(10.0, outputGainQ78 / (20.0 * 256.0)).toDouble();
-      final initialPreSkip = preSkip;
+      var firstEmitted = false;
       var totalFrames = 0;
-      final maxFrames = _maxSeconds * sampleRate;
 
       for (var i = audioStart; i < packets.length; i++) {
         final pkt = packets[i];
@@ -355,24 +559,27 @@ class NativeMusic {
           final fromIdx = startFrame * channels;
           final toIdx = (startFrame + keepFrames) * channels;
           if (gainScale == 1.0) {
-            out.add(Uint8List.sublistView(slice, fromIdx, toIdx));
+            chunkBuf.add(Uint8List.fromList(Uint8List.sublistView(slice, fromIdx, toIdx)));
           } else {
             final scaled = Int16List(keepFrames * channels);
             for (var s = 0; s < scaled.length; s++) {
               scaled[s] = (slice[fromIdx + s] * gainScale).round().clamp(-32768, 32767);
             }
-            out.add(Uint8List.sublistView(scaled));
+            chunkBuf.add(Uint8List.fromList(Uint8List.sublistView(scaled)));
           }
           totalFrames += keepFrames;
+          final threshold = firstEmitted ? (sampleRate ~/ 2) * channels * 2 : (sampleRate ~/ 5) * channels * 2;
+          if (chunkBuf.length >= threshold) {
+            firstEmitted = true;
+            onChunk(chunkBuf.takeBytes());
+          }
         }
-        if (audioPackets > 0) job.progress((i - audioStart + 1) / audioPackets);
+        if (audioPackets > 0) onProgress?.call((i - audioStart + 1) / audioPackets);
         if (totalFrames >= maxFrames) break;
       }
 
-      final pcmBytes = out.takeBytes();
-      job.done(TransferableTypedData.fromList([
-        MidiRenderer.wav(pcmBytes.buffer.asInt16List(pcmBytes.offsetInBytes, pcmBytes.length ~/ 2), sampleRate, channels),
-      ]));
+      if (chunkBuf.isNotEmpty) onChunk(chunkBuf.takeBytes());
+      return totalFrames;
     } finally {
       if (dec != nullptr) {
         final destroy = lib.lookupFunction<Void Function(Pointer<Void>), void Function(Pointer<Void>)>(
@@ -477,7 +684,13 @@ class NativeMusic {
   }
 
   /// Трекерный модуль через libopenmpt: один проход песни, петля — с начала.
-  static (Int16List, int) _renderOpenmpt(DynamicLibrary lib, Uint8List bytes, void Function(double) progress) {
+  static int _decodeOpenmpt(
+    DynamicLibrary lib,
+    Uint8List bytes, {
+    required void Function(int rate, int channels, int estFrames, int loopMs) onHeader,
+    required void Function(Uint8List pcm) onChunk,
+    void Function(double)? onProgress,
+  }) {
     final setRepeat =
         lib.lookupFunction<Int32 Function(Pointer<Void>, Int32), int Function(Pointer<Void>, int)>('openmpt_module_set_repeat_count');
     final duration =
@@ -498,16 +711,16 @@ class NativeMusic {
       setRepeat(mod, 0);
       final seconds = duration(mod);
       final total = (math.min(seconds.isFinite && seconds > 0 ? seconds : _maxSeconds, _maxSeconds) * rate).ceil();
-      final pcm = Int16List(total * 2);
+      onHeader(rate, 2, total, 0);
       var done = 0;
       while (done < total) {
         final n = read(mod, rate, math.min(_chunk, total - done), buf);
         if (n <= 0) break;
-        pcm.setRange(done * 2, (done + n) * 2, buf.asTypedList(n * 2));
+        onChunk(Uint8List.fromList(Uint8List.sublistView(buf.cast<Uint8>().asTypedList(n * 4))));
         done += n;
-        progress(done / total);
+        onProgress?.call(done / total);
       }
-      return (done < total ? Int16List.sublistView(pcm, 0, done * 2) : pcm, 0);
+      return done;
     } finally {
       if (mod != nullptr) destroy(mod);
       malloc.free(data);
@@ -533,7 +746,14 @@ class NativeMusic {
   /// Музыка приставок через libgme, дорожка [subtrack]. Если в файле есть петля
   /// (VGM), рендерим вступление и одну петлю и возвращаем её начало (мс);
   /// иначе — длину из тегов или 2.5 минуты, петля с начала.
-  static (Int16List, int) _renderGme(DynamicLibrary lib, Uint8List bytes, void Function(double) progress, int subtrack) {
+  static int _decodeGme(
+    DynamicLibrary lib,
+    Uint8List bytes,
+    int subtrack, {
+    required void Function(int rate, int channels, int estFrames, int loopMs) onHeader,
+    required void Function(Uint8List pcm) onChunk,
+    void Function(double)? onProgress,
+  }) {
     bytes = _gunzip(bytes);
     final open = lib.lookupFunction<Pointer<Utf8> Function(Pointer<Uint8>, Long, Pointer<Pointer<Void>>, Int32),
         Pointer<Utf8> Function(Pointer<Uint8>, int, Pointer<Pointer<Void>>, int)>('gme_open_data');
@@ -579,16 +799,16 @@ class NativeMusic {
       ignoreSilence?.call(emu, 1);
       check(startTrack(emu, subtrack));
       final total = math.min(lengthMs, _maxSeconds * 1000) * rate ~/ 1000;
-      final pcm = Int16List(total * 2);
+      onHeader(rate, 2, total, loopMs);
       var done = 0;
       while (done < total && ended(emu) == 0) {
         final n = math.min(_chunk, total - done);
         check(play(emu, n * 2, buf));
-        pcm.setRange(done * 2, (done + n) * 2, buf.asTypedList(n * 2));
+        onChunk(Uint8List.fromList(Uint8List.sublistView(buf.cast<Uint8>().asTypedList(n * 4))));
         done += n;
-        progress(done / total);
+        onProgress?.call(done / total);
       }
-      return (done < total ? Int16List.sublistView(pcm, 0, done * 2) : pcm, loopMs);
+      return done;
     } finally {
       if (out.value != nullptr) delete(out.value);
       malloc.free(data);
