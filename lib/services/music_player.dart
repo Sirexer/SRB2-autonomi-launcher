@@ -684,7 +684,14 @@ class MusicPlayer extends ChangeNotifier {
   Future<void> play(MusicTrack t, {Duration from = Duration.zero, int subtrack = 0}) async {
     final token = ++_token;
     _cancelSleep();
-    await _stopCurrent();
+    // Если играет MIDI — ставим на паузу (тишина), не закрывая устройство заранее:
+    // при переходе на следующий MIDI-трек устройство переиспользуется без
+    // закрытия/переоткрытия winmm.
+    if (_midi != null) {
+      _midi!.pause();
+    } else {
+      await _stopCurrent();
+    }
     if (current?.key != t.key || _history.isEmpty) {
       _history.add(t.key);
       if (_history.length > 200) _history.removeAt(0);
@@ -708,6 +715,7 @@ class MusicPlayer extends ChangeNotifier {
       currentFormat = data.format;
       loopStart = data.loopStart;
       if (!data.format.playable) {
+        await _stopCurrent();
         throw UnsupportedError('This format (${data.format.label}) cannot be played in the launcher');
       }
       // MIDI/MUS на устройство системы: без рендера и без аудио-движка. Не
@@ -717,8 +725,17 @@ class MusicPlayer extends ChangeNotifier {
         try {
           final file = await Isolate.run(() => MidiFile.parse(data.bytes));
           if (token != _token) return;
-          pb = await MidiDevicePlayback.start(midiDevice!, file, from: from, volume: volume, loop: loop);
+          final currentMidi = _midi;
+          if (currentMidi != null && currentMidi.device == midiDevice) {
+            pb = await currentMidi.replace(file, from: from, volume: volume, loop: loop);
+          } else {
+            await _stopCurrent();
+            if (token != _token) return;
+            pb = await MidiDevicePlayback.start(midiDevice!, file, from: from, volume: volume, loop: loop);
+          }
         } catch (e) {
+          await _stopCurrent();
+          if (token != _token) return;
           AppLog.console('[midi] $e');
           warning = tr('MIDI device: {error}. Playing with the launcher synthesizer.',
               {'error': '$e'.replaceFirst(RegExp(r'^(Bad state|StateError): '), '')});
@@ -735,6 +752,9 @@ class MusicPlayer extends ChangeNotifier {
           MediaKeys.enable(_onMediaKey);
           return;
         }
+      } else {
+        await _stopCurrent();
+        if (token != _token) return;
       }
       if (!await _ensureEngine()) return;
       // Звук не распаковывается в память целиком (LoadMode.disk): движок
@@ -786,7 +806,10 @@ class MusicPlayer extends ChangeNotifier {
     } on RenderCancelled {
       // Выбран другой трек — его play() уже всё показывает.
     } catch (e) {
-      if (token == _token) error = e is UnsupportedError ? e.message ?? '$e' : '$e';
+      if (token == _token) {
+        await _stopCurrent();
+        error = e is UnsupportedError ? e.message ?? '$e' : '$e';
+      }
     } finally {
       if (token == _token) {
         loading = false;

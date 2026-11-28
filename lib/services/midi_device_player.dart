@@ -9,7 +9,8 @@ import 'midi_out.dart';
 import 'midi_synth.dart';
 
 /// Проигрывание MIDI на устройство системы ([MidiOut]): ноты отправляет
-/// отдельный изолят по своему таймеру. Пауза — тишина на всех каналах;
+/// один постоянный изолят по своему таймеру, чтобы все вызовы winmm / ALSA
+/// шли строго из одного потока по очереди. Пауза — тишина на всех каналах;
 /// перемотка — тишина и заново все инструменты, контроллеры и высота тона
 /// до нового места; громкость — громкость каналов (CC7), устройство не
 /// трогается. Для визуализации — уровни звучащих нот по полосам.
@@ -17,16 +18,20 @@ class MidiDevicePlayback {
   /// Полос визуализации (как у плеера).
   static const bars = 48;
 
+  final int _id;
   final SendPort _commands;
   final ReceivePort _events;
-  final Isolate _isolate;
 
   /// Длина трека.
   final Duration length;
+  final String _device;
+
+  String get device => _device;
 
   Duration _reported = Duration.zero;
   final Stopwatch _since = Stopwatch();
   bool _paused = false;
+  bool _stopped = false;
 
   /// Трек доиграл до конца (без повтора).
   bool finished = false;
@@ -37,30 +42,133 @@ class MidiDevicePlayback {
   /// Устройство отказало во время игры (текст ошибки).
   String? error;
 
-  MidiDevicePlayback._(this._commands, this._events, this._isolate, this.length, this._device);
+  MidiDevicePlayback._(this._id, this._commands, this._events, this.length, this._device);
 
-  final String _device;
-
-  /// Дескриптор устройства из изолята — закрыть, если изолят пришлось убить.
-  int _handle = 0;
-
-  /// Устройством владеет один трек за раз: следующий ждёт, пока прошлый
-  /// закроет устройство (иначе Windows отвечает «занято», ошибка 4).
+  /// Устройством владеет один трек за раз; все операции открытия, смены и
+  /// закрытия выполняются строго последовательно.
   static MidiDevicePlayback? _current;
 
   /// Сколько устройств сейчас открыто (для тестов: не больше одного).
   @visibleForTesting
   static int get openCount => _current == null ? 0 : 1;
-  static Future<void>? _stopping;
+
+  static Future<void> _serial = Future.value();
+  static Isolate? _hostIsolate;
+  static SendPort? _hostPort;
+  static ReceivePort? _hostExit;
+  static ReceivePort? _hostError;
+  static int _nextId = 1;
+  static Completer<SendPort>? _hostStarting;
+
   Future<void>? _stopFuture;
+
+  static Future<T> _runSerialized<T>(Future<T> Function() fn) {
+    final completer = Completer<T>();
+    _serial = _serial.whenComplete(() async {
+      try {
+        completer.complete(await fn());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
+  static Future<SendPort> _ensureHost() async {
+    if (_hostPort case final p?) return p;
+    if (_hostStarting case final pending?) return pending.future;
+    final starting = _hostStarting = Completer<SendPort>();
+    final ready = ReceivePort();
+    final exit = ReceivePort();
+    final err = ReceivePort();
+    _hostExit = exit;
+    _hostError = err;
+
+    void dropHost([Object? failure]) {
+      _hostPort = null;
+      _hostIsolate = null;
+      _hostExit?.close();
+      _hostError?.close();
+      _hostExit = null;
+      _hostError = null;
+      if (!starting.isCompleted) {
+        starting.completeError(failure ?? StateError('MIDI worker exited unexpectedly'));
+      }
+      if (identical(_hostStarting, starting)) _hostStarting = null;
+    }
+
+    late StreamSubscription<dynamic> readySub;
+    readySub = ready.listen((m) {
+      if (m is SendPort && !starting.isCompleted) {
+        _hostPort = m;
+        starting.complete(m);
+      }
+      readySub.cancel();
+      ready.close();
+    });
+    err.listen((e) {
+      final msg = e is List && e.isNotEmpty ? '${e.first}' : '$e';
+      dropHost(StateError(msg));
+    });
+    exit.listen((_) => dropHost());
+
+    try {
+      _hostIsolate = await Isolate.spawn(
+        _hostMain,
+        ready.sendPort,
+        onError: err.sendPort,
+        onExit: exit.sendPort,
+        debugName: 'midi-out',
+      );
+      return await starting.future.timeout(const Duration(seconds: 10));
+    } catch (e) {
+      readySub.cancel();
+      ready.close();
+      _killHost();
+      rethrow;
+    } finally {
+      if (identical(_hostStarting, starting)) _hostStarting = null;
+    }
+  }
+
+  static void _killHost() {
+    _hostPort = null;
+    _hostIsolate?.kill(priority: Isolate.immediate);
+    _hostIsolate = null;
+    _hostExit?.close();
+    _hostError?.close();
+    _hostExit = null;
+    _hostError = null;
+  }
 
   /// Открывает устройство [device] и начинает играть [file] с [from].
   /// Не открылось — исключение с причиной.
   static Future<MidiDevicePlayback> start(String device, MidiFile file,
-      {Duration from = Duration.zero, double volume = 1, bool loop = false}) async {
-    if (_current case final previous?) await previous.stop();
-    if (_stopping case final s?) await s;
-    final events = ReceivePort();
+          {Duration from = Duration.zero, double volume = 1, bool loop = false}) =>
+      _runSerialized(() => _openTrack(device, file, from: from, volume: volume, loop: loop, reuse: false));
+
+  /// Переключает уже открытое устройство на другой трек без его закрытия и
+  /// повторного открытия (на Windows это исключает гонки и зависания winmm).
+  Future<MidiDevicePlayback> replace(MidiFile file,
+          {Duration from = Duration.zero, double volume = 1, bool loop = false}) =>
+      _runSerialized(() => _openTrack(_device, file, from: from, volume: volume, loop: loop, reuse: true));
+
+  static Future<MidiDevicePlayback> _openTrack(
+    String device,
+    MidiFile file, {
+    required Duration from,
+    required double volume,
+    required bool loop,
+    required bool reuse,
+  }) async {
+    final prev = _current;
+    final canReuse = reuse && prev != null && !prev._stopped && prev._device == device;
+    if (!canReuse && prev != null) {
+      await prev._closeNow();
+    }
+
+    final host = await _ensureHost();
+    final id = _nextId++;
     final n = file.events.length;
     final times = Float64List(n);
     final msgs = Int32List(n);
@@ -69,25 +177,31 @@ class MidiDevicePlayback {
       times[i] = e.time;
       msgs[i] = e.status | (e.a << 8) | (e.b << 16);
     }
-    final isolate = await Isolate.spawn(
-      _run,
-      _Start(events.sendPort, device, TransferableTypedData.fromList([times]),
-          TransferableTypedData.fromList([msgs]), file.duration, from.inMicroseconds / 1e6, volume, loop),
-      debugName: 'midi-out',
-    );
-    final ready = Completer<SendPort>();
+
+    final events = ReceivePort();
+    final ack = ReceivePort();
+    final ready = Completer<void>();
     late MidiDevicePlayback playback;
-    var handle = 0;
+    var assigned = false;
+
+    final ackSub = ack.listen((m) {
+      if (ready.isCompleted) return;
+      if (m is String) {
+        ready.completeError(StateError(m));
+      } else {
+        ready.complete();
+      }
+    });
+    final exit = ReceivePort();
+    exit.listen((_) {
+      if (!ready.isCompleted) ready.completeError(StateError('MIDI device worker stopped unexpectedly'));
+    });
+    _hostIsolate?.addOnExitListener(exit.sendPort);
+
     events.listen((m) {
-      if (m is (SendPort, int)) {
-        handle = m.$2;
-        ready.complete(m.$1);
-      } else if (m is String) {
-        if (!ready.isCompleted) {
-          ready.completeError(StateError(m));
-        } else {
-          playback.error = m;
-        }
+      if (!assigned) return;
+      if (m is String) {
+        playback.error = m;
       } else if (m is (double, Float32List?)) {
         playback._reported = Duration(microseconds: (m.$1 * 1e6).round());
         playback._since
@@ -98,21 +212,55 @@ class MidiDevicePlayback {
         playback.finished = true;
       }
     });
+
+    host.send((
+      'start',
+      id,
+      device,
+      TransferableTypedData.fromList([times]),
+      TransferableTypedData.fromList([msgs]),
+      file.duration,
+      from.inMicroseconds / 1e6,
+      volume,
+      loop,
+      canReuse,
+      events.sendPort,
+      ack.sendPort,
+    ));
+
     try {
-      final commands = await ready.future.timeout(const Duration(seconds: 10));
+      await ready.future.timeout(const Duration(seconds: 10));
+      if (canReuse) prev._markReplaced();
       playback = MidiDevicePlayback._(
-          commands, events, isolate, Duration(microseconds: (file.duration * 1e6).round()), device);
-      playback._handle = handle;
+        id,
+        host,
+        events,
+        Duration(microseconds: (file.duration * 1e6).round()),
+        device,
+      );
+      assigned = true;
       playback._reported = from;
       playback._since.start();
       _current = playback;
       return playback;
-    } catch (_) {
+    } catch (e) {
       events.close();
-      isolate.kill(priority: Isolate.immediate);
-      MidiOut.forceClose(device, handle);
+      if (e is TimeoutException) _killHost();
       rethrow;
+    } finally {
+      _hostIsolate?.removeOnExitListener(exit.sendPort);
+      exit.close();
+      await ackSub.cancel();
+      ack.close();
     }
+  }
+
+  void _markReplaced() {
+    if (_stopped) return;
+    _stopped = true;
+    _stopFuture ??= Future.value();
+    _events.close();
+    if (identical(_current, this)) _current = null;
   }
 
   /// Где сейчас трек (между отчётами изолята — по своим часам).
@@ -123,120 +271,181 @@ class MidiDevicePlayback {
   }
 
   void pause() {
+    if (_stopped) return;
     _reported = position;
     _paused = true;
-    _commands.send(#pause);
+    _commands.send(('pause', _id));
   }
 
   void resume() {
+    if (_stopped) return;
     _paused = false;
     _since
       ..reset()
       ..start();
-    _commands.send(#resume);
+    _commands.send(('resume', _id));
   }
 
   void seek(Duration to) {
+    if (_stopped) return;
     finished = false;
     _reported = to;
     _since
       ..reset()
       ..start();
-    _commands.send(('seek', to.inMicroseconds / 1e6));
+    _commands.send(('seek', _id, to.inMicroseconds / 1e6));
   }
 
-  void setVolume(double v) => _commands.send(('volume', v));
+  void setVolume(double v) {
+    if (!_stopped) _commands.send(('volume', _id, v));
+  }
 
-  void setLoop(bool v) => _commands.send(('loop', v));
+  void setLoop(bool v) {
+    if (!_stopped) _commands.send(('loop', _id, v));
+  }
 
-  /// Тишина, устройство закрывается, изолят выходит. Повторный вызов ждёт
-  /// того же.
-  Future<void> stop() => _stopFuture ??= _stopNow();
+  /// Тишина, устройство закрывается. Повторный вызов ждёт того же.
+  Future<void> stop() => _stopFuture ??= _runSerialized(_closeNow);
 
-  Future<void> _stopNow() async {
-    final stopping = _stopping = () async {
+  Future<void> _closeNow() async {
+    if (_stopped) return;
+    _stopped = true;
+    _events.close();
+    final host = _hostPort;
+    if (host != null) {
+      final ack = ReceivePort();
       final done = Completer<void>();
+      final sub = ack.listen((_) {
+        if (!done.isCompleted) done.complete();
+      });
       final exit = ReceivePort();
       exit.listen((_) {
         if (!done.isCompleted) done.complete();
       });
-      _isolate.addOnExitListener(exit.sendPort);
-      _commands.send(#stop);
-      await done.future.timeout(const Duration(seconds: 2), onTimeout: () {
-        // Изолят не ответил: убить и закрыть устройство отсюда.
-        _isolate.kill(priority: Isolate.immediate);
-        MidiOut.forceClose(_device, _handle);
-      });
+      _hostIsolate?.addOnExitListener(exit.sendPort);
+      host.send(('stop', _id, ack.sendPort));
+      await done.future.timeout(const Duration(seconds: 3), onTimeout: _killHost);
+      _hostIsolate?.removeOnExitListener(exit.sendPort);
       exit.close();
-      _events.close();
-    }();
-    await stopping;
+      await sub.cancel();
+      ack.close();
+    }
     if (identical(_current, this)) _current = null;
-    if (identical(_stopping, stopping)) _stopping = null;
   }
 
   // --- Изолят ---
 
-  static Future<void> _run(_Start s) async {
-    MidiOut out;
-    try {
-      out = MidiOut.open(s.device);
-    } catch (e) {
-      s.reply.send('$e');
-      return;
-    }
-    final player = MidiPlaybackCore(out, s.times.materialize().asFloat64List(), s.msgs.materialize().asInt32List(), s.duration,
-        s.volume, s.loop);
+  static void _hostMain(SendPort readyPort) {
     final commands = ReceivePort();
-    s.reply.send((commands.sendPort, out.handle));
-    var stopped = false;
+    readyPort.send(commands.sendPort);
+
+    MidiOut? out;
+    String? openDevice;
+    MidiPlaybackCore? core;
+    SendPort? clientEvents;
+    var activeSession = 0;
+    var pumping = false;
+
+    void startPump() {
+      if (pumping || core == null) return;
+      pumping = true;
+      () async {
+        var lastReport = -1.0;
+        while (core != null) {
+          final c = core!;
+          final sid = activeSession;
+          final events = clientEvents;
+          final now = c.step();
+          if (sid != activeSession || !identical(core, c)) break;
+          if (c.ended) {
+            events?.send(#end);
+            c.ended = false;
+          }
+          // Отчёт ~30 раз в секунду: место и уровни полос.
+          if (now - lastReport >= 0.033 || now < lastReport) {
+            lastReport = now;
+            events?.send((c.time, c.levels()));
+          }
+          // Сон до ближайшей ноты, но не дольше 2 мс: команды тоже нужно читать.
+          await Future<void>.delayed(Duration(microseconds: (c.untilNext() * 1e6).clamp(500, 2000).round()));
+        }
+        pumping = false;
+        if (core != null) startPump();
+      }();
+    }
+
     commands.listen((m) {
       switch (m) {
-        case #pause:
-          player.pause();
-        case #resume:
-          player.resume();
-        case #stop:
-          stopped = true;
-        case ('seek', final double t):
-          player.seek(t);
-        case ('volume', final double v):
-          player.setVolume(v);
-        case ('loop', final bool v):
-          player.loop = v;
+        case (
+            'start',
+            final int id,
+            final String device,
+            final TransferableTypedData times,
+            final TransferableTypedData msgs,
+            final double duration,
+            final double from,
+            final double volume,
+            final bool loop,
+            final bool reuse,
+            final SendPort events,
+            final SendPort ack,
+          ):
+          if (!reuse || out == null || openDevice != device) {
+            activeSession++;
+            core = null;
+            clientEvents = null;
+            if (out != null) {
+              try {
+                out!.close();
+              } catch (_) {}
+              out = null;
+              openDevice = null;
+            }
+            try {
+              out = MidiOut.open(device);
+              openDevice = device;
+            } catch (e) {
+              ack.send('$e');
+              return;
+            }
+          }
+          activeSession = id;
+          clientEvents = events;
+          core = MidiPlaybackCore(
+            out!,
+            times.materialize().asFloat64List(),
+            msgs.materialize().asInt32List(),
+            duration,
+            volume,
+            loop,
+          )..seek(from);
+          ack.send(out!.handle);
+          startPump();
+        case ('pause', final int id) when id == activeSession:
+          core?.pause();
+        case ('resume', final int id) when id == activeSession:
+          core?.resume();
+        case ('seek', final int id, final double t) when id == activeSession:
+          core?.seek(t);
+        case ('volume', final int id, final double v) when id == activeSession:
+          core?.setVolume(v);
+        case ('loop', final int id, final bool v) when id == activeSession:
+          if (core case final c?) c.loop = v;
+        case ('stop', final int id, final SendPort ack):
+          if (id == activeSession) {
+            activeSession++;
+            core = null;
+            clientEvents = null;
+            try {
+              out?.close();
+            } catch (_) {}
+            out = null;
+            openDevice = null;
+          }
+          ack.send(null);
       }
     });
-    player.seek(s.from);
-    var lastReport = -1.0;
-    try {
-      while (!stopped) {
-        final now = player.step();
-        if (player.ended) {
-          s.reply.send(#end);
-          player.ended = false;
-        }
-        // Отчёт ~30 раз в секунду: место и уровни полос.
-        if (now - lastReport >= 0.033 || now < lastReport) {
-          lastReport = now;
-          s.reply.send((player.time, player.levels()));
-        }
-        // Сон до ближайшей ноты, но не дольше 2 мс: команды тоже нужно читать.
-        await Future<void>.delayed(Duration(microseconds: (player.untilNext() * 1e6).clamp(500, 2000).round()));
-      }
-    } finally {
-      out.close();
-      commands.close();
-    }
   }
-}
-
-class _Start {
-  final SendPort reply;
-  final String device;
-  final TransferableTypedData times, msgs;
-  final double duration, from, volume;
-  final bool loop;
-  _Start(this.reply, this.device, this.times, this.msgs, this.duration, this.from, this.volume, this.loop);
 }
 
 /// Состояние проигрывания в изоляте (открыт для тестов).

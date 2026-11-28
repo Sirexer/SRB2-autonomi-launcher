@@ -83,7 +83,21 @@ void main() {
     expect(MidiDevicePlayback.openCount, 1);
     await Future<void>.delayed(const Duration(milliseconds: 120));
     expect(second.position, greaterThan(const Duration(seconds: 1)));
+
+    // Переиспользование открытого устройства через replace и конкурентный start.
+    final replaced = await second.replace(file, from: const Duration(seconds: 2));
+    expect(MidiDevicePlayback.openCount, 1);
     await second.stop();
+    expect(MidiDevicePlayback.openCount, 1);
+
+    final both = await Future.wait([
+      MidiDevicePlayback.start('null:', file),
+      MidiDevicePlayback.start('null:', file, from: const Duration(seconds: 1)),
+    ]);
+    expect(MidiDevicePlayback.openCount, 1);
+    await replaced.stop();
+    await both.first.stop();
+    await both.last.stop();
     await first.stop(); // уже остановлен — просто ждёт того же
     expect(MidiDevicePlayback.openCount, 0);
   });
