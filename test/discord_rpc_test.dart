@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -177,5 +179,38 @@ void main() {
     rpc.clear();
     await rpc.setEnabled(false);
     rpc.dispose();
+  });
+
+  test('rapid setEnabled toggling does not leak worker isolates', () async {
+    final exitPort = ReceivePort();
+    addTearDown(exitPort.close);
+    var spawned = 0;
+    var exited = 0;
+    exitPort.listen((_) => exited++);
+
+    final rpc = DiscordRpcService(
+      DiscordRpcService.defaultApplicationId,
+      (isolate) {
+        spawned++;
+        isolate.addOnExitListener(exitPort.sendPort);
+      },
+    );
+    addTearDown(rpc.dispose);
+
+    for (var i = 0; i < 6; i++) {
+      unawaited(rpc.setEnabled(true));
+      unawaited(rpc.setEnabled(false));
+      await Future<void>.delayed(Duration.zero);
+    }
+    unawaited(rpc.setEnabled(true));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    await rpc.setEnabled(false);
+    rpc.dispose();
+
+    for (var i = 0; i < 200 && (spawned == 0 || exited < spawned); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+    }
+    expect(spawned, greaterThan(0));
+    expect(exited, spawned);
   });
 }

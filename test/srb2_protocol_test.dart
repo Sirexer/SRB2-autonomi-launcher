@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:srb2_autonomi_launcher/models/srb2_server.dart';
 import 'package:srb2_autonomi_launcher/services/server_files.dart';
+import 'package:srb2_autonomi_launcher/services/srb2_file_transfer.dart';
 import 'package:srb2_autonomi_launcher/services/srb2_query.dart';
 
 // --- Сборка пакетов как на сервере SRB2 2.2.15 (раскладка serverinfo_pak) ---
@@ -233,6 +234,66 @@ void main() {
     expect(result.error, 'No response');
   });
 
+  test('16 concurrent UDP queries share a single ephemeral socket', () async {
+    final servers = <RawDatagramSocket>[];
+    final clientPorts = <int>{};
+    for (var i = 0; i < 16; i++) {
+      final server = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      servers.add(server);
+      server.listen((event) {
+        if (event != RawSocketEvent.read) return;
+        Datagram? d;
+        while ((d = server.receive()) != null) {
+          final pkt = Uint8List.fromList(d!.data);
+          if (Srb2Codec.packetType(pkt) == Srb2Protocol.ptAskInfo) {
+            clientPorts.add(d.port);
+            server.send(fakeServerInfo(files: const []), d.address, d.port);
+            server.send(fakePlayerInfo(), d.address, d.port);
+          }
+        }
+      });
+    }
+
+    final client = Srb2QueryClient();
+    addTearDown(client.close);
+    final results = await Future.wait([
+      for (final s in servers) client.query('127.0.0.1', s.port, fullFileList: false),
+    ]);
+    for (final r in results) {
+      expect(r.error, isNull);
+      expect(r.isOnline, isTrue);
+    }
+    expect(clientPorts, hasLength(1));
+  });
+
+  test('closing query client while socket bind is in flight fails cleanly and recovers', () async {
+    final server = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(server.close);
+    server.listen((event) {
+      if (event != RawSocketEvent.read) return;
+      Datagram? d;
+      while ((d = server.receive()) != null) {
+        if (Srb2Codec.packetType(Uint8List.fromList(d!.data)) == Srb2Protocol.ptAskInfo) {
+          server.send(fakeServerInfo(files: const []), d.address, d.port);
+          server.send(fakePlayerInfo(), d.address, d.port);
+        }
+      }
+    });
+
+    final client = Srb2QueryClient();
+    addTearDown(client.close);
+    final aborted = client.query('127.0.0.1', server.port, fullFileList: false);
+    client.close();
+    final abortedResult = await aborted;
+    expect(abortedResult.isOnline, isFalse);
+    expect(abortedResult.error, isNotNull);
+
+    final retry = await client.query('127.0.0.1', server.port, fullFileList: false);
+    expect(retry.error, isNull);
+    expect(retry.isOnline, isTrue);
+  });
+
   group('server files', () {
     late Directory dir;
     setUp(() async => dir = await Directory.systemTemp.createTemp('srb2_files_'));
@@ -303,6 +364,43 @@ void main() {
       );
       expect(await File(target2).exists(), isFalse);
       expect(await File('$target2.part').exists(), isFalse);
+    });
+
+    test('mirror download aborts quickly when cancelled', () async {
+      final http = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => http.close(force: true));
+      http.listen((req) async {
+        req.response.bufferOutput = false;
+        req.response.contentLength = 1024 * 1024;
+        req.response.add(List.filled(4096, 65));
+        await req.response.flush();
+      });
+
+      final source = 'http://127.0.0.1:${http.port}/files';
+      final target = p.join(dir.path, 'DOWNLOAD', 'cancelled.pk3');
+      var cancelled = false;
+      final sw = Stopwatch()..start();
+      await expectLater(
+        ServerFileDownloader.downloadFromMirror(
+          httpSource: source,
+          file: const ServerFile(
+            name: 'cancelled.pk3',
+            size: 1024 * 1024,
+            md5: helloMd5,
+            willSend: ServerFileSend.yes,
+            isFolder: false,
+          ),
+          targetPath: target,
+          onProgress: (got, _) {
+            if (got > 0) cancelled = true;
+          },
+          isCancelled: () => cancelled,
+        ),
+        throwsA(isA<TransferCancelled>()),
+      );
+      expect(sw.elapsedMilliseconds, lessThan(2000));
+      expect(await File(target).exists(), isFalse);
+      expect(await File('$target.part').exists(), isFalse);
     });
   });
 }

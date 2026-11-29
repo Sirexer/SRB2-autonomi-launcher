@@ -8,6 +8,7 @@ import '../models/srb2_server.dart';
 import 'autonomi_service.dart';
 import 'file_hash.dart';
 import 'platform_utils.dart';
+import 'srb2_file_transfer.dart';
 
 /// Индекс файлов папки игры по имени — чтобы понять, какие аддоны сервера
 /// у вас уже есть. SRB2 ищет файл так же: по имени (без учёта регистра)
@@ -188,40 +189,100 @@ class ServerFileDownloader {
     required ServerFile file,
     required String targetPath,
     void Function(int received, int total)? onProgress,
+    bool Function()? isCancelled,
   }) async {
+    if (isCancelled?.call() ?? false) throw const TransferCancelled();
     final part = File('$targetPath.part');
     await part.parent.create(recursive: true);
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15)
       ..userAgent = 'Sonic Robo Blast 2/v2.2.15';
+    Timer? cancelPoll;
+    StreamSubscription<List<int>>? sub;
+    Completer<void>? transfer;
+    var aborted = false;
+
+    void abortNow() {
+      if (aborted) return;
+      aborted = true;
+      client.close(force: true);
+      final t = transfer;
+      if (t != null && !t.isCompleted) t.completeError(const TransferCancelled());
+    }
+
+    void checkCancelled() {
+      if (aborted || (isCancelled?.call() ?? false)) {
+        abortNow();
+        throw const TransferCancelled();
+      }
+    }
+
+    if (isCancelled != null) {
+      cancelPoll = Timer.periodic(const Duration(milliseconds: 50), (_) {
+        if (isCancelled()) abortNow();
+      });
+    }
     try {
       final request = await client.getUrl(mirrorUrl(httpSource, file));
+      checkCancelled();
       final response = await request.close();
+      checkCancelled();
       if (response.statusCode != 200) {
         throw HttpException('HTTP ${response.statusCode}');
       }
       final sink = part.openWrite();
       var received = 0;
+      transfer = Completer<void>();
       try {
-        await for (final chunk in response.timeout(const Duration(seconds: 60))) {
-          sink.add(chunk);
-          received += chunk.length;
-          onProgress?.call(received, file.size);
-        }
+        sub = response.timeout(const Duration(seconds: 60)).listen(
+          (chunk) {
+            if (aborted || (isCancelled?.call() ?? false)) {
+              abortNow();
+              return;
+            }
+            sink.add(chunk);
+            received += chunk.length;
+            onProgress?.call(received, file.size);
+            if (isCancelled?.call() ?? false) abortNow();
+          },
+          onError: (Object err, StackTrace st) {
+            if (!transfer!.isCompleted) {
+              transfer.completeError(aborted ? const TransferCancelled() : err, st);
+            }
+          },
+          onDone: () {
+            if (!transfer!.isCompleted) {
+              if (aborted || (isCancelled?.call() ?? false)) {
+                abortNow();
+              } else {
+                transfer.complete();
+              }
+            }
+          },
+          cancelOnError: true,
+        );
+        await transfer.future;
       } finally {
+        await sub?.cancel();
         await sink.close();
       }
+      checkCancelled();
       if (file.size > 0 && received != file.size) {
         throw const FormatException('Size mismatch');
       }
       if (!await checksumMatches(part.path, file)) {
         throw FormatException(FileHash.isMd5(file.md5) ? 'MD5 mismatch' : 'Checksum mismatch');
       }
+      checkCancelled();
       await part.rename(targetPath);
     } catch (_) {
-      if (await part.exists()) await part.delete();
+      try {
+        if (await part.exists()) await part.delete();
+      } catch (_) {}
+      if (aborted) throw const TransferCancelled();
       rethrow;
     } finally {
+      cancelPoll?.cancel();
       client.close(force: true);
     }
   }

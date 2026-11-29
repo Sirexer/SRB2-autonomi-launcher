@@ -161,6 +161,7 @@ class NativeMusic {
       },
       onChunk: out.add,
       onProgress: job.progress,
+      isCancelled: () => job.isCancelled,
     );
     final pcmBytes = out.takeBytes();
     final wav = Uint8List(44 + pcmBytes.length);
@@ -179,11 +180,15 @@ class NativeMusic {
     int subtrack = 0,
   }) async {
     final port = ReceivePort();
+    final exitPort = ReceivePort();
+    final flag = CancelFlag();
     final header = Completer<(int, int, int, int)>();
     final total = Completer<int>();
     final chunks = StreamController<Uint8List>();
     Isolate? isolate;
+    Timer? forceKill;
     var cancelled = false;
+    var exited = false;
     var returned = false;
 
     void failStreams(Object ex) {
@@ -197,12 +202,29 @@ class NativeMusic {
     void cancel() {
       if (cancelled) return;
       cancelled = true;
-      isolate?.kill(priority: Isolate.immediate);
-      isolate = null;
+      flag.cancel();
+      if (isolate != null && !exited) {
+        forceKill ??= Timer(const Duration(seconds: 2), () {
+          if (!exited) isolate?.kill(priority: Isolate.immediate);
+        });
+      }
       if (!header.isCompleted) header.completeError(const RenderCancelled());
       failStreams(const RenderCancelled());
       port.close();
     }
+
+    exitPort.listen((_) {
+      exited = true;
+      forceKill?.cancel();
+      flag.free();
+      exitPort.close();
+      if (!cancelled && !total.isCompleted) {
+        final ex = StateError('Stream stopped');
+        if (!header.isCompleted) header.completeError(ex);
+        failStreams(ex);
+      }
+      port.close();
+    });
 
     port.listen((msg) {
       if (cancelled) return;
@@ -214,29 +236,16 @@ class NativeMusic {
         case ('d', final int frames):
           if (!total.isCompleted) total.complete(frames);
           if (!chunks.isClosed) chunks.close();
-          isolate?.kill(priority: Isolate.immediate);
-          isolate = null;
           port.close();
         case ('e', final String err):
           final ex = FormatException(err);
           if (!header.isCompleted) header.completeError(ex);
           failStreams(ex);
-          isolate?.kill(priority: Isolate.immediate);
-          isolate = null;
           port.close();
         case final List list:
           final ex = FormatException(list.isEmpty ? 'Stream failed' : '${list.first}');
           if (!header.isCompleted) header.completeError(ex);
           failStreams(ex);
-          isolate?.kill(priority: Isolate.immediate);
-          isolate = null;
-          port.close();
-        case null:
-          if (!total.isCompleted) {
-            final ex = StateError('Stream stopped');
-            if (!header.isCompleted) header.completeError(ex);
-            failStreams(ex);
-          }
           port.close();
       }
     });
@@ -244,9 +253,9 @@ class NativeMusic {
     try {
       isolate = await Isolate.spawn(
         _streamEntry,
-        (TransferableTypedData.fromList([bytes]), format, library, subtrack, port.sendPort),
+        (TransferableTypedData.fromList([bytes]), format, library, subtrack, port.sendPort, flag.address),
         onError: port.sendPort,
-        onExit: port.sendPort,
+        onExit: exitPort.sendPort,
       );
       final (sr, ch, est, loop) = await header.future;
       returned = true;
@@ -260,25 +269,46 @@ class NativeMusic {
         cancel: cancel,
       );
     } catch (_) {
+      if (isolate == null) {
+        flag.free();
+        exitPort.close();
+      }
       cancel();
       rethrow;
     }
   }
 
-  static void _streamEntry((TransferableTypedData, MusicFormat, String?, int, SendPort) init) {
-    final (data, format, library, subtrack, port) = init;
+  static void _streamEntry((TransferableTypedData, MusicFormat, String?, int, SendPort, int) init) {
+    final (data, format, library, subtrack, port, cancelAddr) = init;
+    bool isCancelled() => isCancelFlagSet(cancelAddr);
     try {
       final bytes = data.materialize().asUint8List();
       void sendHeader(int sr, int ch, int est, int loop) => port.send(('h', sr, ch, est, loop));
       void sendChunk(Uint8List pcm) => port.send(('c', TransferableTypedData.fromList([pcm])));
       final int total;
       if (format.isSynth) {
-        total = MidiRenderer.renderStream(bytes, library, onHeader: sendHeader, onChunk: sendChunk);
+        total = MidiRenderer.renderStream(
+          bytes,
+          library,
+          onHeader: sendHeader,
+          onChunk: sendChunk,
+          isCancelled: isCancelled,
+        );
       } else {
         final lib = _open(library!) ?? (throw StateError('Cannot load $library'));
-        total = _decodeAny(lib, bytes, format, subtrack, onHeader: sendHeader, onChunk: sendChunk);
+        total = _decodeAny(
+          lib,
+          bytes,
+          format,
+          subtrack,
+          onHeader: sendHeader,
+          onChunk: sendChunk,
+          isCancelled: isCancelled,
+        );
       }
       port.send(('d', total));
+    } on RenderCancelled {
+      // Изолят уже освободил нативные ресурсы и файл в finally.
     } catch (e) {
       port.send(('e', '$e'));
     }
@@ -292,14 +322,37 @@ class NativeMusic {
     required void Function(int rate, int channels, int estFrames, int loopMs) onHeader,
     required void Function(Uint8List pcm) onChunk,
     void Function(double)? onProgress,
+    bool Function()? isCancelled,
   }) {
     if (format == MusicFormat.opus) {
-      return _decodeOpus(lib, bytes, onHeader: onHeader, onChunk: onChunk, onProgress: onProgress);
+      return _decodeOpus(
+        lib,
+        bytes,
+        onHeader: onHeader,
+        onChunk: onChunk,
+        onProgress: onProgress,
+        isCancelled: isCancelled,
+      );
     }
     if (format.isTracker) {
-      return _decodeOpenmpt(lib, bytes, onHeader: onHeader, onChunk: onChunk, onProgress: onProgress);
+      return _decodeOpenmpt(
+        lib,
+        bytes,
+        onHeader: onHeader,
+        onChunk: onChunk,
+        onProgress: onProgress,
+        isCancelled: isCancelled,
+      );
     }
-    return _decodeGme(lib, bytes, subtrack, onHeader: onHeader, onChunk: onChunk, onProgress: onProgress);
+    return _decodeGme(
+      lib,
+      bytes,
+      subtrack,
+      onHeader: onHeader,
+      onChunk: onChunk,
+      onProgress: onProgress,
+      isCancelled: isCancelled,
+    );
   }
 
   // ---- libvorbisfile: OGG, которые не открывает stb_vorbis ----
@@ -424,6 +477,7 @@ class NativeMusic {
       },
       onChunk: out.add,
       onProgress: job.progress,
+      isCancelled: () => job.isCancelled,
     );
     final pcmBytes = out.takeBytes();
     final wav = Uint8List(44 + pcmBytes.length);
@@ -438,6 +492,7 @@ class NativeMusic {
     required void Function(int rate, int channels, int estFrames, int loopMs) onHeader,
     required void Function(Uint8List pcm) onChunk,
     void Function(double)? onProgress,
+    bool Function()? isCancelled,
   }) {
     final packets = extractOggPackets(bytes);
     if (packets.isEmpty) throw const FormatException('libopus: empty Ogg stream');
@@ -525,6 +580,7 @@ class NativeMusic {
       var totalFrames = 0;
 
       for (var i = audioStart; i < packets.length; i++) {
+        if (isCancelled?.call() ?? false) throw const RenderCancelled();
         final pkt = packets[i];
         if (pkt.data.isEmpty) continue;
         if (pkt.data.length > pktCap) {
@@ -644,10 +700,11 @@ class NativeMusic {
       ..seek = Pointer.fromFunction<Int Function(Pointer<Void>, Int64, Int)>(_ovSeek, -1)
       ..close = nullptr
       ..tell = Pointer.fromFunction<Long Function(Pointer<Void>)>(_ovTell, -1);
-    const chunk = 1 << 16;
+    const chunk = 1 << 14;
     final buffer = calloc<Uint8>(chunk);
     final section = calloc<Int>();
     var opened = false;
+    late final Uint8List wav;
     try {
       // Источник — не NULL: с NULL libvorbisfile ничего не читает (_get_data).
       final rc = openCallbacks(buffer.cast(), vf, nullptr, 0, callbacks.ref);
@@ -662,6 +719,7 @@ class NativeMusic {
       var frames = 0;
       var holes = 0;
       while (true) {
+        if (job.isCancelled) throw const RenderCancelled();
         final n = read(vf, buffer, chunk, 0, 2, 1, section); // little-endian, 16 бит, со знаком
         if (n == 0) break;
         if (n == -128 /* OV_HOLE */) {
@@ -676,9 +734,7 @@ class NativeMusic {
       }
       if (frames == 0) throw const FormatException('libvorbisfile: no audio frames decoded');
       final pcm = out.takeBytes();
-      job.done(TransferableTypedData.fromList([
-        MidiRenderer.wav(pcm.buffer.asInt16List(pcm.offsetInBytes, pcm.length ~/ 2), rate, channels),
-      ]));
+      wav = MidiRenderer.wav(pcm.buffer.asInt16List(pcm.offsetInBytes, pcm.length ~/ 2), rate, channels);
     } finally {
       if (opened) clear(vf);
       calloc.free(buffer);
@@ -687,6 +743,7 @@ class NativeMusic {
       calloc.free(vf);
       _ovData = Uint8List(0);
     }
+    job.done(TransferableTypedData.fromList([wav]));
   }
 
   /// Трекерный модуль через libopenmpt: один проход песни, петля — с начала.
@@ -696,6 +753,7 @@ class NativeMusic {
     required void Function(int rate, int channels, int estFrames, int loopMs) onHeader,
     required void Function(Uint8List pcm) onChunk,
     void Function(double)? onProgress,
+    bool Function()? isCancelled,
   }) {
     final setRepeat =
         lib.lookupFunction<Int32 Function(Pointer<Void>, Int32), int Function(Pointer<Void>, int)>('openmpt_module_set_repeat_count');
@@ -720,6 +778,7 @@ class NativeMusic {
       onHeader(rate, 2, total, 0);
       var done = 0;
       while (done < total) {
+        if (isCancelled?.call() ?? false) throw const RenderCancelled();
         final n = read(mod, rate, math.min(_chunk, total - done), buf);
         if (n <= 0) break;
         onChunk(Uint8List.fromList(Uint8List.sublistView(buf.cast<Uint8>().asTypedList(n * 4))));
@@ -759,6 +818,7 @@ class NativeMusic {
     required void Function(int rate, int channels, int estFrames, int loopMs) onHeader,
     required void Function(Uint8List pcm) onChunk,
     void Function(double)? onProgress,
+    bool Function()? isCancelled,
   }) {
     bytes = _gunzip(bytes);
     final open = lib.lookupFunction<Pointer<Utf8> Function(Pointer<Uint8>, Long, Pointer<Pointer<Void>>, Int32),
@@ -808,6 +868,7 @@ class NativeMusic {
       onHeader(rate, 2, total, loopMs);
       var done = 0;
       while (done < total && ended(emu) == 0) {
+        if (isCancelled?.call() ?? false) throw const RenderCancelled();
         final n = math.min(_chunk, total - done);
         check(play(emu, n * 2, buf));
         onChunk(Uint8List.fromList(Uint8List.sublistView(buf.cast<Uint8>().asTypedList(n * 4))));

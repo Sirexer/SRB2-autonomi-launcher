@@ -542,16 +542,28 @@ class MidiRenderer {
   static void _renderJob(IsolateJob job) {
     final (data, sf2) = job.input as (TransferableTypedData, String?);
     final midi = data.materialize().asUint8List();
+    final Uint8List wav;
     final font = sf2 == null ? null : SoundFont.load(sf2);
     try {
-      job.done(TransferableTypedData.fromList([renderToWav(midi, font, onProgress: job.progress)]));
+      wav = renderToWav(
+        midi,
+        font,
+        onProgress: job.progress,
+        isCancelled: () => job.isCancelled,
+      );
     } finally {
       font?.close();
     }
+    job.done(TransferableTypedData.fromList([wav]));
   }
 
-  static Uint8List renderToWav(Uint8List midi, SoundFont? font, {void Function(double progress)? onProgress}) {
-    final pcm = render(MidiFile.parse(midi), font, onProgress: onProgress);
+  static Uint8List renderToWav(
+    Uint8List midi,
+    SoundFont? font, {
+    void Function(double progress)? onProgress,
+    bool Function()? isCancelled,
+  }) {
+    final pcm = render(MidiFile.parse(midi), font, onProgress: onProgress, isCancelled: isCancelled);
     return wav(pcm, sampleRate, 2);
   }
 
@@ -563,11 +575,19 @@ class MidiRenderer {
     required void Function(int rate, int channels, int estFrames, int loopMs) onHeader,
     required void Function(Uint8List pcm) onChunk,
     void Function(double progress)? onProgress,
+    bool Function()? isCancelled,
   }) {
     final file = MidiFile.parse(midi);
     final font = sf2 == null ? null : SoundFont.load(sf2);
     try {
-      return renderChunks(file, font, onHeader: onHeader, onChunk: onChunk, onProgress: onProgress);
+      return renderChunks(
+        file,
+        font,
+        onHeader: onHeader,
+        onChunk: onChunk,
+        onProgress: onProgress,
+        isCancelled: isCancelled,
+      );
     } finally {
       font?.close();
     }
@@ -579,7 +599,12 @@ class MidiRenderer {
     return ((sec + tail) * sampleRate).ceil();
   }
 
-  static Int16List render(MidiFile file, SoundFont? font, {void Function(double progress)? onProgress}) {
+  static Int16List render(
+    MidiFile file,
+    SoundFont? font, {
+    void Function(double progress)? onProgress,
+    bool Function()? isCancelled,
+  }) {
     final total = totalFrames(file);
     final pcm = Int16List(total * 2);
     final outBytes = pcm.buffer.asUint8List();
@@ -592,6 +617,7 @@ class MidiRenderer {
         outByte += chunk.length;
       },
       onProgress: onProgress,
+      isCancelled: isCancelled,
     );
     return pcm;
   }
@@ -602,6 +628,7 @@ class MidiRenderer {
     void Function(int rate, int channels, int estFrames, int loopMs)? onHeader,
     required void Function(Uint8List pcm) onChunk,
     void Function(double progress)? onProgress,
+    bool Function()? isCancelled,
     int chunkFrames = 8192,
   }) {
     final total = totalFrames(file);
@@ -632,6 +659,7 @@ class MidiRenderer {
     }
 
     for (var start = 0, b = 0; start < total; start += block, b++) {
+      if (isCancelled?.call() ?? false) throw const RenderCancelled();
       if (onProgress != null && b % every == 0) onProgress(start / total);
       final t = start / sampleRate;
       while (ei < file.events.length && file.events[ei].time <= t) {

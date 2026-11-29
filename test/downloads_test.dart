@@ -1,4 +1,10 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
+import 'package:srb2_autonomi_launcher/services/antd_daemon.dart';
 import 'package:srb2_autonomi_launcher/services/downloads.dart';
 
 void main() {
@@ -52,5 +58,45 @@ void main() {
     expect(item.chunksDone, 10);
     expect(item.state, DownloadState.done);
     center.items.clear();
+  });
+
+  test('antd downloadFromSources closes partial file and falls back to mirror on stream drop', () async {
+    final dir = await Directory.systemTemp.createTemp('antd_fallback_');
+    addTearDown(() => dir.delete(recursive: true));
+
+    final badServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => badServer.close(force: true));
+    badServer.listen((req) async {
+      final socket = await req.response.detachSocket(writeHeaders: false);
+      socket.write('HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\npartial');
+      await socket.flush();
+      socket.destroy();
+    });
+
+    const payload = 'antd-binary-ok';
+    final sum = sha256.convert(utf8.encode(payload)).toString();
+    final goodServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => goodServer.close(force: true));
+    goodServer.listen((req) async {
+      if (req.uri.path == '/antd.exe') {
+        req.response.write(payload);
+      } else if (req.uri.path == '/SHA256SUMS') {
+        req.response.write('$sum  antd.exe\n');
+      } else {
+        req.response.statusCode = 404;
+      }
+      await req.response.close();
+    });
+
+    final tmp = File(p.join(dir.path, 'antd.exe.part'));
+    await AntdDaemon.downloadFromSources(
+      tmp,
+      sources: [
+        'http://127.0.0.1:${badServer.port}',
+        'http://127.0.0.1:${goodServer.port}',
+      ],
+      asset: 'antd.exe',
+    );
+    expect(await tmp.readAsString(), payload);
   });
 }

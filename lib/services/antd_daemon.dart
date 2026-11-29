@@ -116,9 +116,13 @@ class AntdDaemon {
       final r = await (await c.getUrl(Uri.parse(url))).close();
       if (r.statusCode != 200) throw Exception('HTTP ${r.statusCode}: $url');
       final sink = dest.openWrite();
-      await r.pipe(sink);
+      try {
+        await sink.addStream(r);
+      } finally {
+        await sink.close();
+      }
     } finally {
-      c.close();
+      c.close(force: true);
     }
   }
 
@@ -155,37 +159,54 @@ class AntdDaemon {
       return;
     }
 
-    Object? error;
-    for (final base in _sources) {
-      try {
-        await _downloadVerified(base, tmp);
-        error = null;
-        break;
-      } catch (e) {
-        error = e;
-        AppLog.console('[antd] download from ${Uri.parse(base).host} failed: $e');
-        if (await tmp.exists()) await tmp.delete();
-      }
-    }
-    if (error != null) throw error;
+    await downloadFromSources(tmp);
 
     await tmp.rename(bin.path);
     if (!Platform.isWindows) await Process.run('chmod', ['755', bin.path]);
     await _removeLegacyBinary();
   }
 
+  /// Downloads and verifies [asset] into [tmp] trying [sources] in order.
+  static Future<void> downloadFromSources(
+    File tmp, {
+    List<String> sources = _sources,
+    String? asset,
+  }) async {
+    final assetName = asset ?? _asset;
+    Object? error;
+    for (final base in sources) {
+      try {
+        await _downloadVerified(base, tmp, asset: assetName);
+        error = null;
+        break;
+      } catch (e) {
+        error = e;
+        AppLog.console('[antd] download from ${Uri.parse(base).host} failed: $e');
+        try {
+          if (await tmp.exists()) await tmp.delete();
+        } catch (_) {}
+      }
+    }
+    if (error != null) throw error;
+  }
+
   /// Downloads the antd binary of the release at [base] into [tmp] and
   /// checks it against SHA256SUMS of the same release.
-  static Future<void> _downloadVerified(String base, File tmp) async {
-    await _download('$base/$_asset', tmp);
+  static Future<void> _downloadVerified(
+    String base,
+    File tmp, {
+    String? asset,
+  }) async {
+    final assetName = asset ?? _asset;
+    await _download('$base/$assetName', tmp);
     final sums = await _fetchText('$base/SHA256SUMS');
     final line = sums.split('\n').firstWhere(
-          (l) => l.contains(_asset),
-          orElse: () => throw Exception('$_asset not found in SHA256SUMS'),
+          (l) => l.contains(assetName),
+          orElse: () => throw Exception('$assetName not found in SHA256SUMS'),
         );
     final expected = line.trim().split(RegExp(r'\s+')).first.toLowerCase();
     final actual = (await sha256.bind(tmp.openRead()).first).toString();
-    if (actual != expected) throw Exception('SHA256 mismatch for $_asset');
+    if (actual != expected) throw Exception('SHA256 mismatch for $assetName');
   }
 
   static Future<bool>? _starting;

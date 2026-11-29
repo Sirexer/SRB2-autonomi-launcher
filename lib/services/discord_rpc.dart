@@ -221,14 +221,17 @@ class DiscordRpcService {
   static const defaultApplicationId = '1576010079444926635';
 
   final String applicationId;
+  final void Function(Isolate)? onWorkerSpawned;
   bool _enabled = false;
   bool _disposed = false;
   DiscordPresence? _latest;
   SendPort? _workerPort;
+  Isolate? _workerIsolate;
   ReceivePort? _readyPort;
-  bool _starting = false;
+  Future<void>? _startFuture;
+  int _epoch = 0;
 
-  DiscordRpcService([this.applicationId = defaultApplicationId]);
+  DiscordRpcService([this.applicationId = defaultApplicationId, this.onWorkerSpawned]);
 
   bool get enabled => _enabled;
 
@@ -238,7 +241,9 @@ class DiscordRpcService {
     if (value) {
       final hadPort = _workerPort != null;
       await _ensureStarted();
-      if (hadPort && _latest != null) _workerPort?.send({'cmd': 'set', 'activity': _latest!.toActivityJson()});
+      if (!_disposed && _enabled && hadPort && _latest != null) {
+        _workerPort?.send({'cmd': 'set', 'activity': _latest!.toActivityJson()});
+      }
     } else {
       _stopWorker();
     }
@@ -267,35 +272,66 @@ class DiscordRpcService {
     _stopWorker();
   }
 
-  Future<void> _ensureStarted() async {
-    if (_disposed || !_enabled || _workerPort != null || _starting) return;
-    _starting = true;
-    final ready = ReceivePort();
-    _readyPort = ready;
+  Future<void> _ensureStarted() {
+    if (_disposed || !_enabled || _workerPort != null) return Future.value();
+    return _startFuture ??= _startLoop();
+  }
+
+  Future<void> _startLoop() async {
     try {
-      await Isolate.spawn(_ipcWorkerMain, (ready.sendPort, applicationId, pid));
-      final first = await ready.first;
-      if (first is SendPort) {
-        if (_disposed || !_enabled) {
-          first.send(const {'cmd': 'stop'});
+      while (!_disposed && _enabled && _workerPort == null) {
+        final epoch = _epoch;
+        final ready = ReceivePort();
+        _readyPort = ready;
+        Isolate? isolate;
+        try {
+          isolate = await Isolate.spawn(_ipcWorkerMain, (ready.sendPort, applicationId, pid));
+          onWorkerSpawned?.call(isolate);
+          if (_disposed || !_enabled || epoch != _epoch) {
+            isolate.kill(priority: Isolate.immediate);
+            continue;
+          }
+          _workerIsolate = isolate;
+          final first = await ready.first;
+          if (first is SendPort) {
+            if (_disposed || !_enabled || epoch != _epoch) {
+              first.send(const {'cmd': 'stop'});
+              if (identical(_workerIsolate, isolate)) _workerIsolate = null;
+              continue;
+            }
+            _workerPort = first;
+            final current = _latest;
+            if (current != null) first.send({'cmd': 'set', 'activity': current.toActivityJson()});
+            return;
+          }
+          isolate.kill(priority: Isolate.immediate);
+          if (identical(_workerIsolate, isolate)) _workerIsolate = null;
           return;
+        } catch (_) {
+          isolate?.kill(priority: Isolate.immediate);
+          if (identical(_workerIsolate, isolate)) _workerIsolate = null;
+          if (epoch != _epoch) continue;
+          return;
+        } finally {
+          ready.close();
+          if (identical(_readyPort, ready)) _readyPort = null;
         }
-        _workerPort = first;
-        final current = _latest;
-        if (current != null) first.send({'cmd': 'set', 'activity': current.toActivityJson()});
       }
-    } catch (_) {
-      _stopWorker();
     } finally {
-      _starting = false;
-      ready.close();
-      if (identical(_readyPort, ready)) _readyPort = null;
+      _startFuture = null;
     }
   }
 
   void _stopWorker() {
-    _workerPort?.send(const {'cmd': 'stop'});
+    _epoch++;
+    final port = _workerPort;
     _workerPort = null;
+    if (port != null) {
+      port.send(const {'cmd': 'stop'});
+    } else {
+      _workerIsolate?.kill(priority: Isolate.immediate);
+    }
+    _workerIsolate = null;
     _readyPort?.close();
     _readyPort = null;
   }

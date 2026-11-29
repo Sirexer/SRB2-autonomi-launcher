@@ -42,6 +42,59 @@ class _Pending {
   int? pingMs;
 }
 
+/// Общий лениво создаваемый UDP-сокет: при параллельных запросах все вызовы
+/// ждут один и тот же [Future], не открывая лишние эфемерные порты.
+class _SharedDatagramSocket {
+  final InternetAddress _bindAddress;
+  final void Function(Datagram) _onPacket;
+
+  RawDatagramSocket? _socket;
+  Future<RawDatagramSocket>? _opening;
+  int _epoch = 0;
+
+  _SharedDatagramSocket(this._bindAddress, this._onPacket);
+
+  Future<RawDatagramSocket> acquire() {
+    final ready = _socket;
+    if (ready != null) return Future.value(ready);
+    return _opening ??= _open(_epoch);
+  }
+
+  Future<RawDatagramSocket> _open(int epoch) async {
+    try {
+      final socket = await RawDatagramSocket.bind(_bindAddress, 0);
+      if (_epoch != epoch) {
+        socket.close();
+        throw const SocketException('Socket closed');
+      }
+      socket.listen(
+        (event) {
+          if (event != RawSocketEvent.read) return;
+          Datagram? d;
+          while ((d = socket.receive()) != null) {
+            _onPacket(d!);
+          }
+        },
+        // Windows сообщает «сеть недоступна» (errno 1231: IPv6 без IPv6-сети,
+        // ICMP unreachable) ошибкой сокета: это не повод для необработанной
+        // ошибки — такой сервер просто не ответит.
+        onError: (Object _) {},
+      );
+      _socket = socket;
+      return socket;
+    } finally {
+      if (_epoch == epoch) _opening = null;
+    }
+  }
+
+  void close() {
+    _epoch++;
+    _opening = null;
+    _socket?.close();
+    _socket = null;
+  }
+}
+
 /// Опрос серверов SRB2 напрямую по UDP — так же, как это делает игра
 /// (PT_ASKINFO → PT_SERVERINFO + PT_PLAYERINFO). Мастер-сервер не нужен.
 class Srb2QueryClient {
@@ -50,34 +103,13 @@ class Srb2QueryClient {
 
   Srb2QueryClient({this.protocol = NetProtocol.srb2});
 
-  RawDatagramSocket? _v4;
-  RawDatagramSocket? _v6;
+  late final _v4 = _SharedDatagramSocket(InternetAddress.anyIPv4, _onPacket);
+  late final _v6 = _SharedDatagramSocket(InternetAddress.anyIPv6, _onPacket);
   final Map<String, _Pending> _pending = {};
+  int _closeEpoch = 0;
 
-  Future<RawDatagramSocket> _socketFor(InternetAddress address) async {
-    if (address.type == InternetAddressType.IPv6) {
-      return _v6 ??= await _bind(InternetAddress.anyIPv6);
-    }
-    return _v4 ??= await _bind(InternetAddress.anyIPv4);
-  }
-
-  Future<RawDatagramSocket> _bind(InternetAddress any) async {
-    final socket = await RawDatagramSocket.bind(any, 0);
-    socket.listen(
-      (event) {
-        if (event != RawSocketEvent.read) return;
-        Datagram? d;
-        while ((d = socket.receive()) != null) {
-          _onPacket(d!);
-        }
-      },
-      // Windows сообщает «сеть недоступна» (errno 1231: IPv6 без IPv6-сети,
-      // ICMP unreachable) ошибкой сокета: это не повод для необработанной
-      // ошибки — такой сервер просто не ответит.
-      onError: (Object _) {},
-    );
-    return socket;
-  }
+  Future<RawDatagramSocket> _socketFor(InternetAddress address) =>
+      (address.type == InternetAddressType.IPv6 ? _v6 : _v4).acquire();
 
   static String _key(InternetAddress a, int port) => '${a.address}:$port';
 
@@ -122,11 +154,14 @@ class Srb2QueryClient {
     Duration timeout = const Duration(seconds: 3),
     bool fullFileList = true,
   }) async {
+    final epoch = _closeEpoch;
     final InternetAddress address;
     final RawDatagramSocket socket;
     try {
       address = await resolve(host);
+      if (_closeEpoch != epoch) return ServerQueryResult(error: 'Closed');
       socket = await _socketFor(address);
+      if (_closeEpoch != epoch) return ServerQueryResult(error: 'Closed');
     } catch (e) {
       return ServerQueryResult(error: e is SocketException ? e.message : '$e');
     }
@@ -203,9 +238,12 @@ class Srb2QueryClient {
   }
 
   void close() {
-    _v4?.close();
-    _v6?.close();
-    _v4 = null;
-    _v6 = null;
+    _closeEpoch++;
+    _v4.close();
+    _v6.close();
+    for (final q in _pending.values) {
+      if (!q.info.isCompleted) q.info.completeError(const SocketException('Closed'));
+    }
+    _pending.clear();
   }
 }

@@ -1287,7 +1287,11 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
   /// игра — к SRB2, своя игра с новым описанием — заново.
   void _gamesChanged() {
     // Серверы и сборки, собранные по старому описанию своей игры.
-    _serversByGame.removeWhere((id, s) => !identical(Games.find(id), s.game));
+    _serversByGame.removeWhere((id, s) {
+      if (identical(Games.find(id), s.game)) return false;
+      s.dispose();
+      return true;
+    });
     _launchByGame.removeWhere((id, l) => !identical(Games.find(id), l.game));
     final now = Games.find(_game.id);
     if (now == null || !Games.isEnabled(now)) {

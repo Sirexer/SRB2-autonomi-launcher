@@ -140,6 +140,7 @@ class ServerDownloads extends ChangeNotifier {
                     onProgress: (got, total) {
                       if (total > 0) progress(got / total);
                     },
+                    isCancelled: () => cancelled,
                   );
                 case ServerFileSource.server:
                   transfer ??= Srb2FileTransfer(host, port, protocol: game.protocol);

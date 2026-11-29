@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
+import 'package:srb2_autonomi_launcher/services/killable.dart';
 import 'package:srb2_autonomi_launcher/services/map_preview.dart';
 import 'package:srb2_autonomi_launcher/services/midi_synth.dart';
 import 'package:srb2_autonomi_launcher/services/music.dart';
@@ -15,6 +16,19 @@ import 'map_preview_test.dart' show buildWad, buildZip;
 
 List<int> _u32le(int v) => [v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >> 24) & 0xFF];
 List<int> _u16le(int v) => [v & 0xFF, (v >> 8) & 0xFF];
+
+void _cooperativeCancelEntry(IsolateJob job) {
+  final (startedPath, cleanedPath) = job.input as (String, String);
+  try {
+    File(startedPath).writeAsStringSync('1');
+    while (!job.isCancelled) {
+      sleep(const Duration(milliseconds: 5));
+    }
+    throw const RenderCancelled();
+  } finally {
+    File(cleanedPath).writeAsStringSync('1');
+  }
+}
 
 /// Минимальный Ogg: страница с пакетом id Vorbis и страница с комментариями.
 Uint8List fakeOgg(Map<String, String> tags, {int rate = 44100, int? granule}) {
@@ -845,5 +859,41 @@ void main() {
     if (vorbisLib != null) {
       await expectLater(NativeMusic.decodeVorbisInBackground(shortOgg, vorbisLib), throwsFormatException);
     }
+  });
+
+  test('cooperative cancellation runs finally blocks and unlocks SoundFont on Windows', () async {
+    final started = p.join(dir.path, 'started.txt');
+    final cleaned = p.join(dir.path, 'cleaned.txt');
+    var cancel = false;
+    final future = runKillable(
+      _cooperativeCancelEntry,
+      (started, cleaned),
+      cancelled: () => cancel,
+    );
+    while (!File(started).existsSync()) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    cancel = true;
+    await expectLater(future, throwsA(isA<RenderCancelled>()));
+    for (var i = 0; i < 40 && !File(cleaned).existsSync(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(File(cleaned).existsSync(), isTrue);
+
+    final sf2Path = p.join(dir.path, 'cancel.sf2');
+    await File(sf2Path).writeAsBytes(fakeSf2(unused: 300000));
+    final stream = await NativeMusic.startStream(fakeMidi(), MusicFormat.midi, sf2Path);
+    stream.cancel();
+    await expectLater(stream.totalFrames, throwsA(isA<RenderCancelled>()));
+    var deleted = false;
+    for (var i = 0; i < 40 && !deleted; i++) {
+      try {
+        File(sf2Path).deleteSync();
+        deleted = true;
+      } catch (_) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    }
+    expect(deleted, isTrue);
   });
 }
