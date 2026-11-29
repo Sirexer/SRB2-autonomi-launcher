@@ -406,6 +406,15 @@ void main() {
     expect(grouped[2].ramps.map((r) => r.first), [1, 2, 3]);
     expect(CharacterScanner.pulseIndices(5), [0, 1, 2, 3, 4, 3, 2, 1]);
   });
+
+  test('parseLuaColorDefs handles unclosed brace at EOF without RangeError', () {
+    const broken = 'freeslot("SKINCOLOR_GRANNYGREEN")\nskincolors[SKINCOLOR_GRANNYGREEN] = {';
+    expect(CharacterScanner.parseLuaColorDefs(broken), isEmpty);
+    const partial = 'skincolors[SKINCOLOR_TEST] = {\nname = "Ok",\nramp = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16}';
+    final defs = CharacterScanner.parseLuaColorDefs(partial);
+    expect(defs, hasLength(1));
+    expect(defs.single.name, 'Ok');
+  });
 }
 
 /// Первый пиксель PNG (RGBA, фильтр None) — для проверки перекраски.

@@ -131,6 +131,7 @@ class MusicPlayer extends ChangeNotifier {
   void Function()? _cancelStream;
   bool _isBufferStream = false;
   Duration? _pendingSeek;
+  File? _tempAudioFile;
 
   /// MIDI на устройство системы (вместо [_handle]).
   MidiDevicePlayback? _midi;
@@ -776,7 +777,10 @@ class MusicPlayer extends ChangeNotifier {
         }
       } else {
         try {
-          source = await soloud.loadMem('${t.key}.${data.format.extension}', data.bytes, mode: LoadMode.disk);
+          if (data.format == MusicFormat.ogg && !isSafeOggForStb(data.bytes)) {
+            throw const FormatException('Incomplete or 0-segment OGG page');
+          }
+          source = await _loadDiskSource(t, data.bytes, data.format.extension, directFile: true);
         } catch (e) {
           // Встроенный декодер (stb_vorbis) не читает часть OGG — например,
           // старые с floor 0; их раскодирует libvorbisfile (в WAV, в кэш).
@@ -786,7 +790,7 @@ class MusicPlayer extends ChangeNotifier {
           final (path, bytes, _) = decoded;
           source = path != null
               ? await soloud.loadFile(path, mode: LoadMode.disk)
-              : await soloud.loadMem('${t.key}.wav', bytes!, mode: LoadMode.disk);
+              : await _loadDiskSource(t, bytes!, 'wav');
         }
       }
       if (token != _token) {
@@ -1057,7 +1061,7 @@ class MusicPlayer extends ChangeNotifier {
             for (final c in pcmChunks) {
               out.add(c);
             }
-            wavSource = await soloud.loadMem('${t.key}#$subtrack.wav', out.toBytes(), mode: LoadMode.disk);
+            wavSource = await _loadDiskSource(t, out.toBytes(), 'wav');
           }
           if (cancelled || token != _token) {
             try {
@@ -1411,24 +1415,77 @@ class MusicPlayer extends ChangeNotifier {
     }
   }
 
+  /// Проверяет, что в OGG нет укороченных или пустых (`nseg == 0`) страниц:
+  /// на них `Soloud_Filehack_fread` в `stb_vorbis` делит на ноль (`0xc0000094`).
+  static bool isSafeOggForStb(Uint8List b) {
+    if (b.length < 27) return false;
+    var pos = 0;
+    while (pos < b.length) {
+      if (pos + 27 > b.length) return false;
+      if (b[pos] != 0x4F || b[pos + 1] != 0x67 || b[pos + 2] != 0x67 || b[pos + 3] != 0x53) return false;
+      final nseg = b[pos + 26];
+      if (nseg == 0) return false;
+      if (pos + 27 + nseg > b.length) return false;
+      var body = 0;
+      for (var i = 0; i < nseg; i++) {
+        body += b[pos + 27 + i];
+      }
+      if (pos + 27 + nseg + body > b.length) return false;
+      pos += 27 + nseg + body;
+    }
+    return true;
+  }
+
+  /// Загружает аудио с диска вместо `loadMem(..., LoadMode.disk)` (в flutter_soloud
+  /// `MemoryFile::~MemoryFile` освобождает буфер через `delete[]` вместо `CoTaskMemFree`,
+  /// что на Windows ломает кучу при ошибке чтения/выгрузке).
+  Future<AudioSource> _loadDiskSource(MusicTrack t, Uint8List bytes, String ext, {bool directFile = false}) async {
+    final soloud = SoLoud.instance;
+    if (directFile && t.entry.isEmpty && File(t.file).existsSync()) {
+      return soloud.loadFile(t.file, mode: LoadMode.disk);
+    }
+    final dir = await Directory.systemTemp.createTemp('srb2al_snd_');
+    final file = File(p.join(dir.path, 'track.$ext'));
+    await file.writeAsBytes(bytes, flush: true);
+    final prev = _tempAudioFile;
+    _tempAudioFile = file;
+    if (prev != null) _deleteTempAudio(prev);
+    try {
+      return await soloud.loadFile(file.path, mode: LoadMode.disk);
+    } catch (_) {
+      if (identical(_tempAudioFile, file)) _tempAudioFile = null;
+      _deleteTempAudio(file);
+      rethrow;
+    }
+  }
+
+  static void _deleteTempAudio(File file) {
+    try {
+      file.parent.deleteSync(recursive: true);
+    } catch (_) {}
+  }
+
   Future<void> _stopCurrent() async {
     _timer?.cancel();
     _cancelStream?.call();
     _cancelStream = null;
     _isBufferStream = false;
     _pendingSeek = null;
-    final h = _handle, s = _source, m = _midi;
+    final h = _handle, s = _source, m = _midi, tmp = _tempAudioFile;
     _timer = null;
     _handle = null;
     _source = null;
     _midi = null;
+    _tempAudioFile = null;
     if (m != null) await m.stop();
-    if (h == null && s == null) return;
-    try {
-      final soloud = SoLoud.instance;
-      if (h != null) await soloud.stop(h);
-      if (s != null) await soloud.disposeSource(s);
-    } catch (_) {}
+    if (h != null || s != null) {
+      try {
+        final soloud = SoLoud.instance;
+        if (h != null) await soloud.stop(h);
+        if (s != null) await soloud.disposeSource(s);
+      } catch (_) {}
+    }
+    if (tmp != null) _deleteTempAudio(tmp);
   }
 
   Future<void> stop() async {

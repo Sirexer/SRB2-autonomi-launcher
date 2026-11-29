@@ -660,15 +660,21 @@ class NativeMusic {
       final total = pcmTotal(vf, -1);
       final out = BytesBuilder(copy: true);
       var frames = 0;
+      var holes = 0;
       while (true) {
         final n = read(vf, buffer, chunk, 0, 2, 1, section); // little-endian, 16 бит, со знаком
         if (n == 0) break;
-        if (n < 0) continue; // OV_HOLE и т.п. — пропуск в потоке
+        if (n == -128 /* OV_HOLE */) {
+          if (++holes > 64) break;
+          continue;
+        }
+        if (n < 0) throw FormatException('libvorbisfile read error ($n)');
         out.add(buffer.asTypedList(n));
         frames += n ~/ (2 * channels);
         if (total > 0) job.progress(math.min(1, frames / total));
         if (frames > _maxSeconds * rate) break;
       }
+      if (frames == 0) throw const FormatException('libvorbisfile: no audio frames decoded');
       final pcm = out.takeBytes();
       job.done(TransferableTypedData.fromList([
         MidiRenderer.wav(pcm.buffer.asInt16List(pcm.offsetInBytes, pcm.length ~/ 2), rate, channels),

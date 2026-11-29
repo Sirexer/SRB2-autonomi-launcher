@@ -788,4 +788,62 @@ void main() {
     cancelledStream.cancel();
     await expectLater(cancelledStream.totalFrames, throwsA(isA<Object>()));
   });
+
+  test('malformed MIDI and truncated OGG/WAV headers fail cleanly without hang or RangeError', () async {
+    final baseMid = fakeMidi();
+    // 1) division == 0.
+    final div0 = Uint8List.fromList(baseMid)
+      ..[12] = 0
+      ..[13] = 0;
+    expect(() => MidiFile.parse(div0), throwsFormatException);
+
+    // 2) Завершающий 0xFF в конце MTrk без байта типа мета-события.
+    final eofFf = Uint8List.fromList([
+      ...baseMid.sublist(0, 18),
+      0, 0, 0, 2, // length = 2
+      0x00, 0xFF,
+    ]);
+    expect(MidiFile.parse(eofFf).events, isEmpty);
+
+    // 3) Переполняющийся VLQ, дающий отрицательный прыжок курсора (бесконечный цикл до фикса).
+    final vlqLoop = Uint8List.fromList([
+      ...baseMid.sublist(0, 18),
+      0, 0, 0, 13,
+      0x00, 0xFF, 0x01,
+      0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x73,
+    ]);
+    expect(() => MidiFile.parse(vlqLoop), throwsFormatException);
+
+    // 4) Укороченный OggS (16 байт) и обрезанный Vorbis-заголовок (41 байт) возвращают null без RangeError,
+    // а защита от 0-сегментных/битых OGG-страниц не пускает их в stb_vorbis (избегая 0xc0000094 в Soloud_Filehack_fread).
+    final shortOgg = Uint8List.fromList(ascii.encode('OggS') + List.filled(12, 0));
+    expect(MusicScanner.durationMs(shortOgg, MusicFormat.ogg), isNull);
+    expect(MusicPlayer.isSafeOggForStb(shortOgg), isFalse);
+    final truncVorbis = Uint8List.fromList([
+      ...ascii.encode('OggS'),
+      ...List.filled(22, 0),
+      1, // 1 segment
+      15, // segment size
+      1, ...ascii.encode('vorbis'),
+      ...List.filled(6, 0), // обрывается посреди sampleRate
+    ]);
+    expect(MusicScanner.durationMs(truncVorbis, MusicFormat.ogg), isNull);
+    expect(MusicPlayer.isSafeOggForStb(truncVorbis), isFalse);
+
+    // OGG со страницей nseg == 0 тоже отклоняется, а целая страница — проходит.
+    final zeroSegOgg = Uint8List.fromList([...ascii.encode('OggS'), ...List.filled(23, 0)]);
+    expect(MusicPlayer.isSafeOggForStb(zeroSegOgg), isFalse);
+    final validOggPage = Uint8List.fromList([...ascii.encode('OggS'), ...List.filled(22, 0), 1, 2, 0xAA, 0xBB]);
+    expect(MusicPlayer.isSafeOggForStb(validOggPage), isTrue);
+
+    final vorbisLib = NativeMusic.findVorbisFile([
+      p.join('build', 'windows', 'x64', 'runner', 'Release'),
+      p.join('build', 'windows', 'x64', 'runner', 'Release', 'lib'),
+      p.join('build', 'windows', 'x64', 'runner', 'Debug'),
+      p.join('build', 'windows', 'x64', 'runner', 'Debug', 'lib'),
+    ]);
+    if (vorbisLib != null) {
+      await expectLater(NativeMusic.decodeVorbisInBackground(shortOgg, vorbisLib), throwsFormatException);
+    }
+  });
 }

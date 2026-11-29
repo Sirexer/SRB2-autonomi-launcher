@@ -853,7 +853,7 @@ class MusicScanner {
     for (var p = 12; p + 8 <= b.length;) {
       final id = latin1.decode(b.sublist(p, p + 4));
       final len = bd.getUint32(p + 4, Endian.little);
-      if (id == 'fmt ' && p + 16 <= b.length) byteRate = bd.getUint32(p + 16, Endian.little);
+      if (id == 'fmt ' && p + 20 <= b.length) byteRate = bd.getUint32(p + 16, Endian.little);
       if (id == 'data') return byteRate <= 0 ? null : math.min(len, b.length - p - 8) / byteRate;
       p += 8 + len + (len & 1);
     }
@@ -863,14 +863,14 @@ class MusicScanner {
   /// Позиция последней страницы Ogg (granule) / частота; у Opus — 48 кГц
   /// минус pre-skip.
   static double? _oggSeconds(Uint8List b) {
-    if (!_starts(b, _a('OggS'))) return null;
+    if (b.length < 27 || !_starts(b, _a('OggS'))) return null;
     final bd = ByteData.sublistView(b);
     final first = 27 + b[26];
     var rate = 0, preSkip = 0;
-    if (_starts(b, _a('OpusHead'), first)) {
+    if (first + 12 <= b.length && _starts(b, _a('OpusHead'), first)) {
       rate = 48000;
       preSkip = bd.getUint16(first + 10, Endian.little);
-    } else if (_starts(b, [1, ..._a('vorbis')], first)) {
+    } else if (first + 16 <= b.length && _starts(b, [1, ..._a('vorbis')], first)) {
       rate = bd.getUint32(first + 12, Endian.little);
     }
     if (rate <= 0) return null;

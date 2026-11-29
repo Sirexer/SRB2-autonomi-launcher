@@ -34,6 +34,7 @@ class MidiFile {
     final tracks = bd.getUint16(10);
     final division = bd.getUint16(12);
     if (division & 0x8000 != 0) throw const FormatException('SMPTE time is not supported');
+    if (division <= 0) throw const FormatException('Invalid MIDI division');
     var p = 8 + headerLen;
 
     // (тик, порядок, статус, a, b) и смены темпа (тик, мкс на четверть).
@@ -53,10 +54,11 @@ class MidiFile {
       var running = 0;
       int vlq() {
         var v = 0;
-        while (p < end) {
+        for (var n = 0; p < end; n++) {
+          if (n >= 4) throw const FormatException('MIDI VLQ overflow');
           final c = b[p++];
           v = (v << 7) | (c & 0x7F);
-          if (c & 0x80 == 0) break;
+          if (c & 0x80 == 0) return v;
         }
         return v;
       }
@@ -71,18 +73,19 @@ class MidiFile {
           status = running; // running status
         }
         if (status == 0xFF) {
+          if (p >= end) break;
           final type = b[p++];
           final l = vlq();
           if (type == 0x51 && l == 3 && p + 3 <= end) {
             tempos.add((tick, (b[p] << 16) | (b[p + 1] << 8) | b[p + 2]));
           }
-          p += l;
+          p = math.min(end, p + l);
           if (type == 0x2F) break; // конец дорожки
         } else if (status == 0xF0 || status == 0xF7) {
           // Длину — отдельно: в `p += vlq()` бралось бы старое p, до сдвига
           // внутри vlq, и позиция отставала бы на байт длины.
           final l = vlq();
-          p += l; // SysEx
+          p = math.min(end, p + l); // SysEx
         } else if (status >= 0x80) {
           running = status;
           final type = status & 0xF0;
@@ -572,7 +575,8 @@ class MidiRenderer {
 
   static int totalFrames(MidiFile file) {
     const tail = 2.0; // хвост на затухание
-    return ((math.max(0.0, file.duration) + tail) * sampleRate).ceil();
+    final sec = file.duration.isFinite ? math.max(0.0, file.duration) : 0.0;
+    return ((sec + tail) * sampleRate).ceil();
   }
 
   static Int16List render(MidiFile file, SoundFont? font, {void Function(double progress)? onProgress}) {

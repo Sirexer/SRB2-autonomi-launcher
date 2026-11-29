@@ -839,7 +839,7 @@ class CharacterScanner {
         if (c == '}') depth--;
         i++;
       }
-      final body = text.substring(m.end, i - 1);
+      final body = depth == 0 && i > m.end ? text.substring(m.end, i - 1) : text.substring(m.end);
       final name = RegExp(r'''name\s*=\s*["']([^"']*)["']''').firstMatch(body)?.group(1);
       final rampText = RegExp(r'ramp\s*=\s*\{([^}]*)\}').firstMatch(body)?.group(1);
       final ramp = rampText == null ? null : _ramp(rampText);
