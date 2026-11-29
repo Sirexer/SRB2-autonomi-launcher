@@ -44,7 +44,8 @@ dependencies:
   # Строки для вызова WinAPI (PlaySound) — звуки интерфейса на Windows.
   ffi: ^2.1.0
   # Звук плеера (OGG/MP3/FLAC/WAV, бесшовные петли). На Linux сборка без
-  # системных libopus/libogg: NO_OPUS_OGG_LIBS=1 (Opus тогда не играет).
+  # системных dev-заголовков libopus/libogg: NO_OPUS_OGG_LIBS=1 (Opus играет
+  # через libopus.so.0 из libopus0).
   flutter_soloud: ^3.5.0
 
   # Dart client for antd, vendored from WithAutonomi/ant-sdk (antd-dart):

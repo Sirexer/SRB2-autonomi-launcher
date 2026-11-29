@@ -20,7 +20,7 @@
 ## Фильтры
 
 My servers, Hide empty, Hide offline (по умолчанию включён), Modified, Hide
-local list и выбор режимов (включая режимы из аддонов). В Настройки → Серверы:
+modified, Hide local list и выбор режимов (включая режимы из аддонов). В Настройки → Серверы:
 
 - **Скрывать неподдерживаемые серверы** — отвечающие «Unsupported server
   (different game version)»;

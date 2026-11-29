@@ -54,7 +54,8 @@ their title.
 - **Characters**: icon, portrait and the description from the character
   select menu.
 - The star adds the add-on to favorites; the star button by the search box
-  shows favorites only.
+  shows favorites only, and the download button next to it hides add-ons that
+  are not downloaded.
 
 ## Search and tags
 

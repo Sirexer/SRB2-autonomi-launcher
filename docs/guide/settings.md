@@ -10,7 +10,7 @@ updates, data), **Games** (which games are in the switcher, custom games),
 **Addons** (hidden tags, tags on the add-on page, repository updates, list
 sections), **Experimental** (player, progress, replays, save protection, Discord Rich Presence). Below, under
 the **game** picker, are the game's sections: **Game folder**, **Launch**
-(executables), **Servers** and [**Models**](#3d-models). The game can be picked right in the window —
+(executables), **Servers**, [**Models**](#3d-models) and **Config** (editing the game's `.cfg`, key/gamepad binds with Detect & Gamepad Tester, and config backups). The game can be picked right in the window —
 it does not change the launcher's current game. The settings buttons on the
 tabs open the matching section.
 

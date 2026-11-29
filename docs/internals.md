@@ -131,9 +131,10 @@ numbers would shift). Compressed WADs (`ZWAD`, LZF) are read.
   `M_START`/`M_END`, in PK3s `Music/`; titles from `MUSICDEF`. The result is
   cached by file size and time (`music/scan_cache.json`).
 - Duplicates: by size and CRC-32 of the contents (PK3s already store the CRC).
-- MIDI/MUS, modules and console music are rendered to WAV first and kept in
-  `music_render/` (up to 1 GB, oldest removed; all of it when
-  `_renderCacheVersion` changes, so bump it when rendering changes). The own synthesizer is
+- MIDI/MUS, Opus, modules and console music stream PCM progressively from a
+  background isolate (seeking works immediately during rendering) and are saved
+  as WAV in `music_render/` when complete (up to 1 GB, oldest removed; all of
+  it when `_renderCacheVersion` changes, so bump it when rendering changes). The own synthesizer is
   `lib/services/midi_synth.dart`; a SoundFont is read from disk in parts (only
   the samples of the notes played). Modules use libopenmpt, console music
   libgme, old OGG libvorbisfile, and Ogg Opus libopus (48 kHz with `OpusHead`
@@ -302,8 +303,8 @@ session bus). `--new-instance` skips it.
 
 ## Rendering
 
-- Impeller draws (Flutter's default); `--skia` switches to Skia. Which one is
-  in the log (`renderer: ...`).
+- Impeller draws (Flutter's default); on Windows `--skia` switches to Skia
+  (`--impeller` forces Impeller). Which one is in the log (`renderer: ...`).
 - A theme's background picture is decoded once, already scaled down (to the
   screen or 2048 px), and blurred once — not by a window-sized layer on every
   frame.
@@ -323,9 +324,9 @@ Presence (off by default, `discord_rpc_enabled`).
   on Linux — to Unix domain sockets (`discord-ipc-0..9`) under
   `$XDG_RUNTIME_DIR`, `$TMPDIR`, `$TMP`, `$TEMP` or `/tmp` (including Flatpak
   and Snap paths).
-- **Handshake and updates**: waits for Discord's `READY` event (with a 1.5 s
+- **Handshake and updates**: waits for Discord's `READY` event (with a 6 s
   fallback), replies to `PING` frames, coalesces rapid `SET_ACTIVITY` updates
-  with a 200 ms debounce and retries once after 3 s on `ERROR`.
+  with a 200 ms debounce and retries up to 3 times every 3 s on `ERROR`.
 - **Activity modes**:
   - `type: 0` (Playing) — launcher status: current game, session timer, active
     tab (open add-on, launch queue count, selected server with player count,

@@ -18,8 +18,8 @@
 
 ## Filters
 
-My servers, Hide empty, Hide offline (on by default), Modified, Hide local
-list and gametypes (including add-on gametypes). In Settings → Servers:
+My servers, Hide empty, Hide offline (on by default), Modified, Hide
+modified, Hide local list and gametypes (including add-on gametypes). In Settings → Servers:
 
 - **Hide unsupported servers** — those answering "Unsupported server
   (different game version)";

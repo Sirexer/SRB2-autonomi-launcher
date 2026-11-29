@@ -24,7 +24,7 @@ other downloads and files you open; an add-on does not have to be queued.
 ## Formats
 
 OGG Vorbis, Opus, MP3, FLAC, WAV, MIDI and Doom MUS, tracker modules
-MOD/XM/IT/S3M (libopenmpt) and console music SPC, VGM/VGZ, NSF, GBS, GYM, HES,
+MOD/XM/IT/S3M/MPTM (libopenmpt) and console music SPC, VGM/VGZ, NSF, GBS, GYM, HES,
 KSS, SAP, AY (libgme) — with the same libraries the game uses. The launcher
 looks for them next to itself (the `lib` folder), in the game folders and in
 the system (Linux: `libopenmpt0`, `libgme0`, `libopus0`; the AppImage has
@@ -53,14 +53,15 @@ Windows).
 
 ## MIDI
 
-The **SoundFont** button above the list chooses where MIDI goes:
+The **SoundFont** / **MIDI** output button above the list chooses where MIDI goes:
 
 - **The launcher's synthesizer**: simple built-in sounds or a **SoundFont**
-  (`.sf2`) — added ones stay in the list for quick switching. A track is
-  rendered first (progress in percent) and kept on disk, so it starts at once
-  next time. Big SoundFonts are fast: only the samples of the notes played are
-  read from disk.
-- **A MIDI device of the system** (the default on Windows): Microsoft GS
+  (`.sf2`) — added ones stay in the list for quick switching. Tracks start
+  playing progressively as chunks are rendered (seeking works right away) and
+  the finished WAV is kept on disk, so repeat plays start directly from cache.
+  Big SoundFonts are fast: only the samples of the notes played are read from
+  disk.
+- **A MIDI device of the system** (the default on Windows): `Windows default (MIDI Mapper)` / Microsoft GS
   Wavetable Synth (how MIDI sounds in the game itself), VirtualMIDISynth, an
   external synthesizer; on Linux, ALSA ports (FluidSynth, TiMidity++). The
   track starts at once; seek, pause and volume work as usual and the

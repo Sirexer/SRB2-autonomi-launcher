@@ -23,7 +23,7 @@ Ubuntu (WSL works too; for an AppImage that runs on most distributions, use
 Ubuntu 22.04 like CI):
 
 ```bash
-sudo apt-get install -y git curl unzip xz-utils zip python3 file clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libasound2-dev libgme0 libopenmpt0
+sudo apt-get install -y git curl unzip xz-utils zip python3 file clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libasound2-dev libgme0 libopenmpt0 libopus0
 ```
 ```bash
 bash packaging/build_linux.sh
