@@ -21,9 +21,11 @@ import '../services/server_blacklist.dart';
 import '../services/server_downloads.dart';
 export '../services/server_downloads.dart' show RepoFileRef;
 import '../services/server_files.dart';
+import '../services/server_links.dart';
 import '../services/servers_store.dart';
 import '../utils/natural_compare.dart';
 import 'build_split_button.dart';
+import 'link_join_dialog.dart';
 import 'snack.dart';
 import 'srb2_text.dart';
 
@@ -516,66 +518,26 @@ class _ServersTabState extends State<ServersTab> {
   /// SRB2 найдёт их в DOWNLOAD по MD5 и не будет качать при подключении.
   Future<void> _join(ServerRow row, {String? executableId}) async {
     if (_busy) return;
-    // Кнопка Join — сборкой по умолчанию; стрелка рядом — выбранной.
-    executableId ??= widget.launch.defaultExecutable?.id;
-    if (widget.gameFolder == null) {
-      widget.onJoin(row.address, null, executableId);
-      return;
-    }
-
     setState(() => _joiningKey = row.key);
     try {
-      // Свежая информация с полным списком аддонов.
-      final info = (await store.queryServer(row.host, row.port))?.info ?? row.result?.info;
-      if (info == null || !mounted) {
-        if (mounted) widget.onJoin(row.address, null, executableId);
-        return;
-      }
-      if (info.files.any((f) => !f.isFolder && !_local.containsKey(f.md5))) {
-        await _checkLocalFiles(info);
-      }
-      if (!mounted) return;
-
-      final missing = _missing(info);
-      if (missing.isNotEmpty) {
-        final downloadable = [for (final f in missing) if (_canDownload(f, info)) f];
-        await _download(downloadable, info, row);
-        if (!mounted || _cancel) return;
-
-        final still = _missing(info);
-        if (still.isNotEmpty) {
-          final go = await showDialog<bool>(
-            context: context,
-            builder: (context) => AlertDialog(
-              icon: const Icon(Icons.warning_amber_rounded, color: Colors.orangeAccent, size: 36),
-              title: Text('${still.length} addon(s) could not be downloaded'),
-              content: SizedBox(
-                width: 460,
-                child: Text(
-                  '${still.map((f) => f.name).join('\n')}\n\n'
-                  '${tr('The game will try to get them itself when joining, if the server sends them.')}',
-                ),
-              ),
-              actions: [
-                TextButton(onPressed: () => Navigator.pop(context, false), child: Text(tr('Cancel'))),
-                ElevatedButton(onPressed: () => Navigator.pop(context, true), child: Text(tr('Join anyway'))),
-              ],
-            ),
-          );
-          if (go != true) return;
-        }
-      }
-      if (!mounted) return;
-      // Все аддоны сервера есть — грузим их заранее, в порядке сервера:
-      // SRB2 требует точного совпадения списка загруженных файлов.
-      final paths = [for (final f in info.files) if (!f.isFolder) _local[f.md5]];
-      final canPreload = info.files.isNotEmpty &&
-          info.files.every((f) => !f.isFolder) &&
-          paths.every((x) => x != null && x.isNotEmpty);
-      widget.onJoin(
-        row.address,
-        canPreload && store.preloadAddons && store.game.protocol.preloadFiles ? [for (final x in paths) x!] : null,
-        executableId,
+      await joinServerAddress(
+        context: context,
+        store: store,
+        game: game,
+        gameFolder: widget.gameFolder,
+        launch: widget.launch,
+        repoFiles: widget.repoFiles,
+        host: row.host,
+        port: row.port,
+        serverKeyId: row.key,
+        address: row.address,
+        cachedInfo: row.result?.info,
+        executableId: executableId,
+        isStillMounted: () => mounted,
+        onLocalUpdated: () {
+          if (mounted) setState(() {});
+        },
+        onLaunch: widget.onJoin,
       );
     } finally {
       if (mounted) setState(() => _joiningKey = null);
@@ -969,6 +931,16 @@ class _ServersTabState extends State<ServersTab> {
                 showSnack(context, SnackBar(content: Text(tr('Address copied'))));
               },
             ),
+            IconButton(
+              icon: const Icon(Icons.link, size: 16),
+              tooltip: tr('Copy srb2al:// link'),
+              visualDensity: VisualDensity.compact,
+              onPressed: () {
+                final url = ServerLink.buildUrl(store.game.id, row.host, row.port);
+                Clipboard.setData(ClipboardData(text: url));
+                showSnack(context, SnackBar(content: Text(tr('Link copied'))));
+              },
+            ),
           ],
         ),
         const SizedBox(height: 8),
@@ -1035,29 +1007,41 @@ class _ServersTabState extends State<ServersTab> {
             ],
           ),
           const SizedBox(height: 16),
-          Row(
-            children: [
-              // Составная кнопка: «Подключиться» — сборкой по умолчанию,
-              // стрелка — выбрать другую сборку.
-              BuildSplitButton(
-                launch: widget.launch,
-                label: tr('Join'),
-                buttonTooltip: _missingDownloadable(info).isEmpty
-                    ? tr('Start the game and connect')
-                    : tr('Download {n} missing addon(s), then connect', {'n': _missingDownloadable(info).length}),
-                menuTooltip: tr('Join with another build'),
-                enabled: !_busy && _joiningKey == null,
-                busy: _joiningKey == row.key,
-                onPressed: (id) => _join(row, executableId: id),
-              ),
-              const SizedBox(width: 12),
-              if (!_busy && _missingDownloadable(info).isNotEmpty)
-                OutlinedButton.icon(
-                  icon: const Icon(Icons.download),
-                  label: Text(tr('Download missing ({n})', {'n': _missingDownloadable(info).length})),
-                  onPressed: () => _download(_missingDownloadable(info), info, row),
-                ),
-            ],
+          Builder(
+            builder: (context) {
+              final downloadable = _missingDownloadable(info);
+              final downloadableSize = ServerDownloads.formatSize(ServerDownloads.totalSize(downloadable));
+              return Row(
+                children: [
+                  // Составная кнопка: «Подключиться» — сборкой по умолчанию,
+                  // стрелка — выбрать другую сборку.
+                  BuildSplitButton(
+                    launch: widget.launch,
+                    label: tr('Join'),
+                    buttonTooltip: downloadable.isEmpty
+                        ? tr('Start the game and connect')
+                        : tr('Download {n} missing addon(s) ({size}), then connect', {
+                            'n': downloadable.length,
+                            'size': downloadableSize,
+                          }),
+                    menuTooltip: tr('Join with another build'),
+                    enabled: !_busy && _joiningKey == null,
+                    busy: _joiningKey == row.key,
+                    onPressed: (id) => _join(row, executableId: id),
+                  ),
+                  const SizedBox(width: 12),
+                  if (!_busy && downloadable.isNotEmpty)
+                    OutlinedButton.icon(
+                      icon: const Icon(Icons.download),
+                      label: Text(tr('Download missing ({n} · {size})', {
+                        'n': downloadable.length,
+                        'size': downloadableSize,
+                      })),
+                      onPressed: () => _download(downloadable, info, row),
+                    ),
+                ],
+              );
+            },
           ),
           const SizedBox(height: 4),
           // BlanKart грузит аддоны сервера только сам (compatmode) — галочки нет.
@@ -1111,9 +1095,19 @@ class _ServersTabState extends State<ServersTab> {
           _sectionTitle(tr('Addons ({n})', {'n': info.files.length}), accent),
           if (widget.gameFolder == null)
             Padding(
-              padding: EdgeInsets.only(bottom: 8),
-              child: Text(tr('Set the game folder in Settings to see which addons you already have.'),
-                  style: TextStyle(color: Colors.orangeAccent, fontSize: 12)),
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                info.files.any((f) => !f.isFolder && f.size > 0)
+                    ? '${tr('Set the game folder in Settings to see which addons you already have.')} · '
+                        '${tr('Total size: {size}', {'size': ServerDownloads.formatSize(ServerDownloads.totalSize(info.files.where((f) => !f.isFolder)))})}'
+                    : tr('Set the game folder in Settings to see which addons you already have.'),
+                style: const TextStyle(color: Colors.orangeAccent, fontSize: 12),
+              ),
+            )
+          else if (_missingAddonsSummaryLine(info) case final summaryLine?)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(summaryLine, style: const TextStyle(color: Colors.grey, fontSize: 12)),
             ),
           if (info.files.isEmpty)
             Text(tr('The server runs without addons.'), style: TextStyle(color: Colors.grey))
@@ -1461,7 +1455,7 @@ class _ServersTabState extends State<ServersTab> {
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text('${_formatSize(f.size)} · ${FileHash.isMd5(f.md5) ? 'MD5' : 'XXH3'} ${f.md5}',
+          Text('${ServerDownloads.formatSize(f.size)} · ${FileHash.isMd5(f.md5) ? 'MD5' : 'XXH3'} ${f.md5}',
               style: const TextStyle(fontSize: 11)),
           Tooltip(
             message: local != null && local.isNotEmpty ? local : '',
@@ -1619,15 +1613,28 @@ class _ServersTabState extends State<ServersTab> {
     return h > 0 ? '$h:${two(m)}:${two(s)}' : '$m:${two(s)}';
   }
 
-  static String _formatSize(int bytes) {
-    const units = ['B', 'KiB', 'MiB', 'GiB'];
-    var v = bytes.toDouble();
-    var i = 0;
-    while (v >= 1024 && i < units.length - 1) {
-      v /= 1024;
-      i++;
+  String? _missingAddonsSummaryLine(ServerInfo info) {
+    final files = [for (final f in info.files) if (!f.isFolder) f];
+    if (files.isEmpty || files.any((f) => !_local.containsKey(f.md5))) return null;
+    final missing = _missing(info);
+    if (missing.isEmpty) return null;
+    final s = ServerDownloads.summarizeMissing(info, missing, widget.repoFiles);
+    final size = ServerDownloads.formatSize(s.missingBytes);
+    if (s.downloadableCount == missing.length) {
+      return tr('Not downloaded: {m} ({size})', {'m': missing.length, 'size': size});
     }
-    return '${v.toStringAsFixed(i == 0 ? 0 : 1)} ${units[i]}';
+    if (s.downloadableCount > 0) {
+      return tr('Not downloaded: {m} ({size}; {d} downloadable: {dSize})', {
+        'm': missing.length,
+        'size': size,
+        'd': s.downloadableCount,
+        'dSize': ServerDownloads.formatSize(s.downloadableBytes),
+      });
+    }
+    return tr('Not downloaded: {m} ({size}; cannot be downloaded automatically)', {
+      'm': missing.length,
+      'size': size,
+    });
   }
 }
 

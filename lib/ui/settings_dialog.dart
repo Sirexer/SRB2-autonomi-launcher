@@ -13,6 +13,7 @@ import '../services/launch_settings.dart';
 import '../services/platform_utils.dart';
 import '../services/app_paths.dart';
 import '../services/save_guard.dart';
+import '../services/server_links.dart';
 import '../services/servers_store.dart';
 import 'addon_icon.dart';
 import 'appearance_pickers.dart';
@@ -112,6 +113,7 @@ class SettingsDialog extends StatefulWidget {
   final ValueChanged<GameDef> onHiddenFoldersChanged;
   final bool discordRpcEnabled;
   final ValueChanged<bool>? onDiscordRpcChanged;
+  final ValueChanged<bool>? onLinkPromptChanged;
 
   const SettingsDialog({
     super.key,
@@ -155,6 +157,7 @@ class SettingsDialog extends StatefulWidget {
     required this.onHiddenFoldersChanged,
     this.discordRpcEnabled = false,
     this.onDiscordRpcChanged,
+    this.onLinkPromptChanged,
   });
 
   /// Открывает настройки на нужном разделе.
@@ -779,6 +782,83 @@ class _SettingsDialogState extends State<SettingsDialog> {
                   onPressed: () => openFolder(context, dir),
                 ),
               ],
+            );
+          },
+        ),
+        const SizedBox(height: 16),
+        _title(tr('Server links (srb2al://)')),
+        _hint(tr('Open srb2al://join/... links from your browser or Discord directly in the launcher.')),
+        _linkSettingsBlock(),
+      ],
+    );
+  }
+
+  Widget _linkSettingsBlock() {
+    final reg = ServerLinkRegistry.status();
+    final canManage = reg.state != LinkRegistrationState.unsupported;
+    final (statusText, statusColor) = switch (reg.state) {
+      LinkRegistrationState.registered => (tr('Registered for this launcher'), Colors.green),
+      LinkRegistrationState.otherTarget => (
+          tr('Registered for another executable: {path}', {'path': reg.registeredPath ?? '?'}),
+          Colors.orangeAccent,
+        ),
+      LinkRegistrationState.notRegistered => (tr('Not registered'), Colors.grey),
+      LinkRegistrationState.unsupported => (tr('Protocol registration is not supported on this OS'), Colors.grey),
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (canManage) ...[
+          Row(
+            children: [
+              if (reg.state != LinkRegistrationState.registered)
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.link, size: 18),
+                  label: Text(reg.state == LinkRegistrationState.otherTarget
+                      ? tr('Update srb2al:// protocol')
+                      : tr('Register srb2al:// protocol')),
+                  onPressed: () async {
+                    final ok = await ServerLinkRegistry.register();
+                    if (!mounted) return;
+                    setState(() {});
+                    if (!ok) {
+                      showSnack(context, SnackBar(content: Text(tr('Could not register srb2al:// protocol'))));
+                    }
+                  },
+                ),
+              if (reg.state == LinkRegistrationState.registered || reg.state == LinkRegistrationState.otherTarget) ...[
+                if (reg.state != LinkRegistrationState.registered) const SizedBox(width: 8),
+                OutlinedButton.icon(
+                  icon: const Icon(Icons.link_off, size: 18),
+                  label: Text(tr('Remove registration')),
+                  onPressed: () async {
+                    await ServerLinkRegistry.unregister();
+                    if (mounted) setState(() {});
+                  },
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 6),
+        ],
+        Text(statusText, style: TextStyle(fontSize: 12, color: statusColor)),
+        const SizedBox(height: 4),
+        FutureBuilder<SharedPreferences>(
+          future: SharedPreferences.getInstance(),
+          builder: (context, snap) {
+            final prefs = snap.data;
+            return SwitchListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              value: prefs?.getBool(ServerLink.askPrefKey) ?? true,
+              onChanged: prefs == null
+                  ? null
+                  : (v) async {
+                      await prefs.setBool(ServerLink.askPrefKey, v);
+                      widget.onLinkPromptChanged?.call(v);
+                      if (mounted) setState(() {});
+                    },
+              title: Text(tr('Ask before joining via srb2al:// link')),
             );
           },
         ),

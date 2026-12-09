@@ -9,6 +9,7 @@ import '../models/game.dart';
 import '../services/app_log.dart';
 import '../services/custom_games.dart';
 import '../services/platform_utils.dart';
+import '../services/server_links.dart';
 import 'appearance_pickers.dart';
 import 'game_icon.dart';
 import 'games_settings.dart' show gameSubtitle;
@@ -34,6 +35,7 @@ class FirstRunChoice {
   final bool replays;
   final bool saveProtection;
   final bool discordRpc;
+  final bool registerServerLinks;
 
   const FirstRunChoice({
     required this.connectRepository,
@@ -46,6 +48,7 @@ class FirstRunChoice {
     required this.replays,
     required this.saveProtection,
     this.discordRpc = false,
+    this.registerServerLinks = false,
   });
 }
 
@@ -75,6 +78,9 @@ class FirstRunWizard extends StatefulWidget {
   final bool saveProtection;
   final bool discordRpc;
 
+  /// Текущий статус регистрации `srb2al://` (для тестов можно передать явно).
+  final LinkRegistrationStatus? linkStatus;
+
   const FirstRunWizard({
     super.key,
     this.pointer,
@@ -88,6 +94,7 @@ class FirstRunWizard extends StatefulWidget {
     this.replays = false,
     required this.saveProtection,
     this.discordRpc = false,
+    this.linkStatus,
   });
 
   static Future<FirstRunChoice?> show(BuildContext context, FirstRunWizard wizard) => showDialog<FirstRunChoice>(
@@ -135,6 +142,10 @@ class _FirstRunWizardState extends State<FirstRunWizard> {
   late bool _replays = widget.replays;
   late bool _saveProtection = widget.saveProtection;
   late bool _discordRpc = widget.discordRpc;
+  late final LinkRegistrationStatus _linkStatus = widget.linkStatus ?? ServerLinkRegistry.status();
+  late bool _registerServerLinks =
+      _linkStatus.state == LinkRegistrationState.notRegistered ||
+      _linkStatus.state == LinkRegistrationState.otherTarget;
 
   _Step get _step => _steps[_index];
   bool get _last => _index == _steps.length - 1;
@@ -246,6 +257,9 @@ class _FirstRunWizardState extends State<FirstRunWizard> {
         replays: _replays,
         saveProtection: _saveProtection,
         discordRpc: _discordRpc,
+        registerServerLinks: _linkStatus.state != LinkRegistrationState.registered &&
+            _linkStatus.state != LinkRegistrationState.unsupported &&
+            _registerServerLinks,
       ),
     );
   }
@@ -378,6 +392,27 @@ class _FirstRunWizardState extends State<FirstRunWizard> {
             widget.onThemeChanged(v);
           },
         ),
+        if (_linkStatus.state != LinkRegistrationState.unsupported) ...[
+          const SizedBox(height: 20),
+          const Divider(height: 1),
+          const SizedBox(height: 12),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            value: _linkStatus.state == LinkRegistrationState.registered || _registerServerLinks,
+            onChanged: _linkStatus.state == LinkRegistrationState.registered
+                ? null
+                : (v) => setState(() => _registerServerLinks = v),
+            title: Text(tr('Register srb2al:// server links')),
+            subtitle: Text(switch (_linkStatus.state) {
+              LinkRegistrationState.registered => tr('Already registered for this launcher.'),
+              LinkRegistrationState.otherTarget => tr(
+                  'Currently points to {path}. Turning this on updates it to this launcher.',
+                  {'path': _linkStatus.registeredPath ?? ''},
+                ),
+              _ => tr('Allow opening srb2al:// server links from a browser or chat directly in the launcher.'),
+            }),
+          ),
+        ],
       ];
 
   List<Widget> _repository() => [

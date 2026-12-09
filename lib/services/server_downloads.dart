@@ -74,6 +74,45 @@ class ServerDownloads extends ChangeNotifier {
         null => '',
       };
 
+  /// Человекочитаемый размер файлов в байтах (`B`, `KiB`, `MiB`, `GiB`).
+  static String formatSize(int bytes) {
+    const units = ['B', 'KiB', 'MiB', 'GiB'];
+    var v = bytes < 0 ? 0.0 : bytes.toDouble();
+    var i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    return '${v.toStringAsFixed(i == 0 ? 0 : 1)} ${units[i]}';
+  }
+
+  /// Суммарный размер переданных файлов сервера в байтах.
+  static int totalSize(Iterable<ServerFile> files) => files.fold(0, (sum, f) => sum + f.size);
+
+  /// Подсчитывает общий размер недостающих файлов [missing] и ту их часть,
+  /// для которой есть автоматический источник скачивания.
+  static ({int missingBytes, int downloadableCount, int downloadableBytes}) summarizeMissing(
+    ServerInfo info,
+    Iterable<ServerFile> missing,
+    Map<String, RepoFileRef> repoFiles,
+  ) {
+    var missingBytes = 0;
+    var downloadableCount = 0;
+    var downloadableBytes = 0;
+    for (final f in missing) {
+      missingBytes += f.size;
+      if (sourcesFor(f, info, repoFiles).isNotEmpty) {
+        downloadableCount++;
+        downloadableBytes += f.size;
+      }
+    }
+    return (
+      missingBytes: missingBytes,
+      downloadableCount: downloadableCount,
+      downloadableBytes: downloadableBytes,
+    );
+  }
+
   /// Скачивает [files] сервера [key] в папку загрузок игры. true — все
   /// скачаны и не было отмены.
   Future<bool> download({

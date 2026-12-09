@@ -1191,6 +1191,22 @@ class MasterServerParser {
 (String, int)? parseServerAddress(String input) {
   var s = input.trim();
   if (s.isEmpty) return null;
+  if (s.toLowerCase().startsWith('srb2al://')) {
+    var rest = s.substring(9);
+    final qIdx = rest.indexOf(RegExp(r'[?#]'));
+    if (qIdx >= 0) rest = rest.substring(0, qIdx);
+    while (rest.endsWith('/')) {
+      rest = rest.substring(0, rest.length - 1);
+    }
+    final parts = [for (final p in rest.split('/')) if (p.isNotEmpty) p];
+    if (parts.length == 2) {
+      s = parts[1];
+    } else if (parts.length == 3 && (parts[0].toLowerCase() == 'join' || parts[0].toLowerCase() == 'connect')) {
+      s = parts[2];
+    } else {
+      return null;
+    }
+  }
   s = s.replaceFirst(RegExp(r'^(srb2|ringracers|drrr)://', caseSensitive: false), '');
   if (s.endsWith('/')) s = s.substring(0, s.length - 1);
 

@@ -26,6 +26,17 @@ class WindowEffects {
       AppLog.console('[window] effects: $e');
     }
   }
+
+  /// Разворачивает компактное окно входа по `srb2al://` до обычного размера.
+  static Future<void> expandWindow() async {
+    try {
+      if (Platform.isWindows || Platform.isLinux) {
+        await _channel.invokeMethod('expandWindow');
+      }
+    } catch (e) {
+      AppLog.console('[window] expand: $e');
+    }
+  }
 }
 
 typedef _FindWindowExN = IntPtr Function(IntPtr, IntPtr, Pointer<Utf16>, Pointer<Utf16>);

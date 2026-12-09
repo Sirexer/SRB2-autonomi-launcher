@@ -90,6 +90,7 @@ class ThemeDropdown extends StatelessWidget {
       // Новые/удалённые темы — поле заново.
       key: ValueKey('${themes.length}:$value'),
       initialValue: themes.any((t) => t.key == value) ? value : themes.first.key,
+      isExpanded: true,
       decoration: const InputDecoration(border: OutlineInputBorder(), isDense: true),
       items: [
         for (final t in themes)

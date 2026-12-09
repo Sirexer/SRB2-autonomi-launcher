@@ -26,6 +26,7 @@ import 'services/downloads.dart';
 import 'models/game.dart';
 import 'models/launch_config.dart';
 import 'models/mod_item.dart';
+import 'models/srb2_server.dart';
 import 'services/addon_contents.dart';
 import 'services/app_activity.dart';
 import 'services/discord_rpc.dart';
@@ -41,9 +42,11 @@ import 'services/map_preview.dart';
 import 'services/autonomi_service.dart';
 import 'services/addon_paths.dart';
 import 'services/antd_daemon.dart';
+import 'services/game_launcher.dart';
 import 'services/launch_settings.dart';
 import 'services/platform_utils.dart';
 import 'services/search_query.dart';
+import 'services/server_links.dart';
 import 'services/servers_store.dart';
 import 'services/tag_groups.dart';
 import 'services/state_history.dart';
@@ -58,6 +61,8 @@ import 'ui/character_picker.dart';
 import 'ui/color_preview.dart';
 import 'ui/kept_scroll.dart';
 import 'ui/launch_panel.dart';
+import 'ui/link_join_dialog.dart';
+import 'ui/link_launch_screen.dart';
 import 'ui/player_tab.dart';
 import 'ui/progress_tab.dart';
 import 'ui/replays_tab.dart';
@@ -114,7 +119,7 @@ Future<void> main(List<String> args) async {
           ),
         ),
       );
-  runApp(const SRB2LauncherApp());
+  runApp(SRB2LauncherApp(initialLink: ServerLink.extractAnyFromArgs(args)));
 }
 
 /// Запись кэша MD5: действительна, пока размер и время изменения файла не менялись.
@@ -167,7 +172,8 @@ class _RepoDownload {
 }
 
 class SRB2LauncherApp extends StatefulWidget {
-  const SRB2LauncherApp({super.key});
+  final String? initialLink;
+  const SRB2LauncherApp({super.key, this.initialLink});
 
   @override
   State<SRB2LauncherApp> createState() => _SRB2LauncherAppState();
@@ -175,11 +181,27 @@ class SRB2LauncherApp extends StatefulWidget {
 
 class _SRB2LauncherAppState extends State<SRB2LauncherApp> {
   String _currentThemeKey = AppThemes.deepOrange;
+  late bool _compactLinkMode = widget.initialLink != null && ServerLink.parse(widget.initialLink!) != null;
+  bool _openedFromCompact = false;
+  SettingsSection? _initialSettingsSection;
+
+  Future<void> _openFullLauncher({SettingsSection? settingsSection}) async {
+    await WindowEffects.expandWindow();
+    if (!mounted) return;
+    setState(() {
+      _initialSettingsSection = settingsSection;
+      _openedFromCompact = true;
+      _compactLinkMode = false;
+    });
+  }
 
   @override
   void initState() {
     super.initState();
     _loadTheme();
+    if (widget.initialLink != null && !_compactLinkMode) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => WindowEffects.expandWindow());
+    }
     I18n.instance.addListener(_onLanguageChanged);
   }
 
@@ -231,10 +253,17 @@ class _SRB2LauncherAppState extends State<SRB2LauncherApp> {
         }
         return ThemeBackground(theme: t, child: out);
       },
-      home: MainLauncherScreen(
-        currentThemeKey: _currentThemeKey,
-        onThemeChanged: (newKey) => _setTheme(newKey),
-      ),
+      home: _compactLinkMode && widget.initialLink != null
+          ? LinkLaunchScreen(
+              initialLink: widget.initialLink!,
+              onOpenFullLauncher: _openFullLauncher,
+            )
+          : MainLauncherScreen(
+              currentThemeKey: _currentThemeKey,
+              onThemeChanged: (newKey) => _setTheme(newKey),
+              initialLink: (_compactLinkMode || _openedFromCompact) ? null : widget.initialLink,
+              initialSettingsSection: _initialSettingsSection,
+            ),
     );
   }
 }
@@ -242,11 +271,15 @@ class _SRB2LauncherAppState extends State<SRB2LauncherApp> {
 class MainLauncherScreen extends StatefulWidget {
   final String currentThemeKey;
   final ValueChanged<String> onThemeChanged;
+  final String? initialLink;
+  final SettingsSection? initialSettingsSection;
 
   const MainLauncherScreen({
     super.key,
     required this.currentThemeKey,
     required this.onThemeChanged,
+    this.initialLink,
+    this.initialSettingsSection,
   });
 
   @override
@@ -308,6 +341,12 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
 
   /// Вкладка Replays (экспериментальная, SRB2 2.2) включена.
   bool _replaysEnabled = false;
+
+  static const _linkChannel = MethodChannel('srb2al/links');
+  bool _askBeforeLinkJoin = true;
+  bool _dataLoaded = false;
+  bool _handlingLink = false;
+  late String? _pendingLink = widget.initialLink;
 
   /// Аддоны, скрытые из Progress (имена файлов прогресса).
   final Set<String> _progressHidden = {};
@@ -484,7 +523,7 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
 
   // Ключи настроек текущей игры (у SRB2 — прежние).
   String get _kFolder => _folderKey(_game);
-  static String _folderKey(GameDef g) => g == Games.srb2 ? 'srb2_folder_path' : g.key('folder_path');
+  static String _folderKey(GameDef g) => gameFolderPrefKey(g);
 
   /// Папка игры [g] из настроек (у текущей — выбранная сейчас).
   Future<String?> _folderOf(GameDef g) async {
@@ -664,6 +703,11 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
       },
     );
     _loadSavedData();
+    _linkChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onLink' && call.arguments is String) {
+        _handleServerLink(call.arguments as String);
+      }
+    });
     _player.addListener(_syncDiscordPresence);
     _player.positionListenable.addListener(_onPlayerPositionRpc);
     HardwareKeyboard.instance.addHandler(_onMediaKey);
@@ -683,6 +727,7 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
 
   @override
   void dispose() {
+    _linkChannel.setMethodCallHandler(null);
     _player.removeListener(_syncDiscordPresence);
     _player.positionListenable.removeListener(_onPlayerPositionRpc);
     _replayWatchTimer?.cancel();
@@ -813,32 +858,35 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
     _pointerManualOnly.addAll(prefs.getStringList('repository_pointers_manual') ?? const []);
 
     final imageHashes = <String>{};
-    final savedManifestsRaw = prefs.getString('saved_repositories');
-    if (savedManifestsRaw != null) {
-      try {
-        final Map<String, dynamic> decoded = jsonDecode(savedManifestsRaw);
-        Map<String, List<ModItem>> restoredGroups = {};
-
-        decoded.forEach((title, jsonValue) {
-          final mods = ManifestService.parseMainIndex(jsonValue.toString(), sourceName: title);
-          restoredGroups[title] = mods;
-          rawManifests[title] = jsonValue.toString();
-
-          for (var mod in mods) {
-            if (mod.imageHash.isNotEmpty) imageHashes.add(mod.imageHash);
-          }
-        });
-
-        setState(() => manifestGroups = restoredGroups);
+    try {
+      final restored = loadSavedRepositories(prefs);
+      if (restored.groups.isNotEmpty) {
+        rawManifests.addAll(restored.raw);
+        imageHashes.addAll(restored.imageHashes);
+        setState(() => manifestGroups = restored.groups);
         _refreshDownloaded();
-      } catch (e) {
-        print('Error restoring repositories: $e');
       }
+    } catch (e) {
+      AppLog.console('Error restoring repositories: $e');
     }
 
     // Пока демон запускается, показываем картинки из кэша на диске.
     for (final hash in imageHashes) {
       _loadModImage(hash);
+    }
+
+    _askBeforeLinkJoin = prefs.getBool(ServerLink.askPrefKey) ?? true;
+    _dataLoaded = true;
+    final pendingLink = _pendingLink;
+    if (pendingLink != null) {
+      _pendingLink = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_handleServerLink(pendingLink));
+      });
+    } else if (widget.initialSettingsSection case final section?) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_openSettings(section));
+      });
     }
 
     // pointer.txt — сразу, не дожидаясь antd: «Подключить» в окне сам его ждёт.
@@ -974,6 +1022,12 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
     if (choice.replays != _replaysEnabled) await _setReplaysEnabled(choice.replays);
     if (choice.saveProtection != SaveGuard.enabled) await _setSaveProtection(choice.saveProtection);
     if (choice.discordRpc != _discordRpcEnabled) await _setDiscordRpc(choice.discordRpc);
+    if (choice.registerServerLinks) {
+      final registered = await ServerLinkRegistry.register();
+      if (!registered) {
+        AppLog.console('[links] failed to register srb2al:// handler during first-run setup');
+      }
+    }
     if (!mounted) return;
     _gamesChanged();
     if (choice.connectRepository && pointer != null) unawaited(_connectPointerRepository(pointer));
@@ -1511,8 +1565,117 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
     _saveLaunchQueue();
   }
 
-  Map<String, String>? _cleanChildEnvironment() => cleanChildEnvironment();
+  /// Обрабатывает ссылку `srb2al://join/...`: переключает игру, при необходимости
+  /// спрашивает подтверждение со списком сборок и подключается к серверу.
+  Future<void> _handleServerLink(String raw) async {
+    if (!mounted) return;
+    if (!_dataLoaded) {
+      _pendingLink = raw;
+      return;
+    }
+    if (_handlingLink) return;
+    _handlingLink = true;
+    try {
+      final link = ServerLink.parse(raw);
+      if (link == null) {
+        showSnack(context, SnackBar(content: Text(tr('Invalid srb2al:// link'))));
+        return;
+      }
+      var targetGame = _game;
+      if (link.gameId != null) {
+        final found = Games.find(link.gameId!);
+        if (found == null) {
+          await showDialog<void>(
+            context: context,
+            builder: (context) => AlertDialog(
+              title: Text(tr('Unknown game')),
+              content: Text(tr('This link is for game "{id}", which is not in the launcher.', {'id': link.gameId!})),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(context), child: Text(tr('OK'))),
+              ],
+            ),
+          );
+          return;
+        }
+        if (!Games.isEnabled(found)) {
+          final enable = await showDialog<bool>(
+            context: context,
+            builder: (context) => AlertDialog(
+              title: Text(tr('{game} is disabled', {'game': found.name})),
+              content: Text(tr('Enable {game} to join this server?', {'game': found.name})),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(context, false), child: Text(tr('Cancel'))),
+                ElevatedButton(onPressed: () => Navigator.pop(context, true), child: Text(tr('Enable'))),
+              ],
+            ),
+          );
+          if (enable != true || !mounted) return;
+          final prefs = await SharedPreferences.getInstance();
+          await CustomGames.setEnabled(prefs, found.id, true);
+          _gamesChanged();
+          if (!mounted) return;
+        }
+        targetGame = found;
+      }
 
+      if (targetGame != _game) {
+        await _switchGame(targetGame);
+        if (!mounted) return;
+      }
+      final launch = await _launchOf(targetGame);
+      if (!mounted) return;
+      final folder = srb2FolderPath;
+      final defaultExe = launch.defaultExecutable;
+      var chosenExeId = defaultExe?.id;
+      ServerInfo? cachedInfo;
+
+      if (_askBeforeLinkJoin || folder == null || defaultExe == null) {
+        final choice = await LinkJoinDialog.show(
+          context,
+          link: link,
+          game: targetGame,
+          store: _servers,
+          launch: launch,
+          gameFolder: folder,
+          repoFiles: _repoFilesByMd5(),
+          askEveryTime: _askBeforeLinkJoin,
+          onAskEveryTimeChanged: (v) async {
+            _askBeforeLinkJoin = v;
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.setBool(ServerLink.askPrefKey, v);
+          },
+        );
+        if (choice == null || !mounted) return;
+        if (choice.openSettings) {
+          await _openSettings(folder == null ? SettingsSection.game : SettingsSection.launch);
+          return;
+        }
+        chosenExeId = choice.executableId;
+        cachedInfo = choice.info;
+      }
+
+      setState(() => _currentTab = 2);
+      await joinServerAddress(
+        context: context,
+        store: _servers,
+        game: targetGame,
+        gameFolder: srb2FolderPath,
+        launch: launch,
+        repoFiles: _repoFilesByMd5(),
+        host: link.host,
+        port: link.port,
+        serverKeyId: link.key,
+        address: link.address,
+        cachedInfo: cachedInfo,
+        executableId: chosenExeId,
+        isStillMounted: () => mounted,
+        onLaunch: (address, files, executableId) =>
+            _launchGame(connectTo: address, serverFiles: files, executableId: executableId),
+      );
+    } finally {
+      _handlingLink = false;
+    }
+  }
 
   /// Окно настроек (разделы: General, Game folder, Addons, Launch, Servers).
   Future<void> _openSettings([SettingsSection section = SettingsSection.general]) {
@@ -1528,6 +1691,7 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
         onGamesChanged: _gamesChanged,
         discordRpcEnabled: _discordRpcEnabled,
         onDiscordRpcChanged: _setDiscordRpc,
+        onLinkPromptChanged: (v) => _askBeforeLinkJoin = v,
         onHiddenFoldersChanged: (g) {
           if (g.id == _game.id) _refreshServerAddons();
         },
@@ -1709,25 +1873,8 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
   /// в папке игры (`srb2win.exe`, `./lsdl2srb2`), иначе остаются как есть и
   /// ищутся ОС в PATH (`srb2`, `flatpak`). Если команда стандартная, пробуем
   /// и другие известные имена бинарника SRB2.
-  Future<String> _resolveExecutable(String executable, {required bool isDefault}) async {
-    if (p.isAbsolute(executable)) return executable;
-
-    final candidates = <String>[executable];
-    if (Platform.isWindows && p.extension(executable).isEmpty) {
-      candidates.add('$executable.exe');
-    }
-    if (isDefault) {
-      candidates.addAll(PlatformUtils.knownExecutables(game: _game).where((e) => e != executable));
-    }
-
-    for (final name in candidates) {
-      final local = p.normalize(p.join(srb2FolderPath!, name));
-      if (await FileSystemEntity.type(local) == FileSystemEntityType.file) {
-        return local;
-      }
-    }
-    return executable;
-  }
+  Future<String> _resolveExecutable(String executable, {required bool isDefault}) =>
+      resolveGameExecutable(executable, game: _game, gameFolder: srb2FolderPath!, isDefault: isDefault);
 
   /// Вкладки: Addons, Launch (с размером очереди), Servers.
   List<String> get _tabLabels => [
@@ -2159,12 +2306,7 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
 
   /// Файлы всех подключённых репозиториев по MD5 — вкладка Servers
   /// предлагает скачать из них аддоны сервера, которых у вас нет.
-  Map<String, RepoFileRef> _repoFilesByMd5() => {
-        for (final mods in _visibleGroups.values)
-          for (final mod in mods)
-            for (final file in mod.files)
-              if (file.md5.isNotEmpty && file.hash.isNotEmpty) file.md5.toLowerCase(): (mod, file),
-      };
+  Map<String, RepoFileRef> _repoFilesByMd5() => repoFilesForGame(manifestGroups, _game);
 
   /// Окно с предупреждением/ошибкой. true — если нажата кнопка [actionLabel].
   Future<bool> _showProblem({
@@ -2279,8 +2421,7 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
   /// Путь для -file: относительно папки игры, если файл внутри неё. SRB2
   /// (D_IsPathAllowed) сравнивает начало абсолютного пути со своим путём
   /// с учётом регистра, а относительный путь без ".." принимает всегда.
-  String _gameRelative(String folder, String path) =>
-      p.isWithin(folder, path) ? p.relative(path, from: folder) : path;
+  String _gameRelative(String folder, String path) => gameRelativePath(folder, path);
 
   /// Запуск игры. [connectTo] — адрес сервера (вкладка Servers): очередь не
   /// передаётся; [serverFiles] — аддоны сервера в его порядке, они грузятся
@@ -2532,30 +2673,7 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
               {'command': [executable, ...finalArgs].map(PlatformUtils.quoteIfNeeded).join(' ')})),
         ),
       );
-      final childEnv = _cleanChildEnvironment();
-
-      // Команда, которой нет ни в папке игры, ни в PATH, но которую знает
-      // оболочка (alias srb2legacy=... в ~/.bashrc): запуск через оболочку.
-      var exe = executable;
-      var args = finalArgs;
-      if (!Platform.isWindows && !executable.contains('/') && !PlatformUtils.onPath(executable, childEnv)) {
-        final viaShell = await PlatformUtils.shellCommand(executable, childEnv);
-        if (viaShell != null) {
-          AppLog.console('[launch] "$executable" is not on PATH; starting it through ${viaShell.$1} (alias or function)');
-          exe = viaShell.$1;
-          args = [...viaShell.$2, ...finalArgs];
-        }
-      }
-
-      final proc = await Process.start(
-        exe,
-        args,
-        mode: ProcessStartMode.detached,
-        workingDirectory: folder,
-        environment: childEnv,
-        includeParentEnvironment: childEnv == null,
-      );
-      return proc.pid;
+      return await startDetachedGameProcess(executable: executable, finalArgs: finalArgs, folder: folder);
     } on ProcessException catch (e) {
       if (!mounted) return null;
       ScaffoldMessenger.of(context).hideCurrentSnackBar();
