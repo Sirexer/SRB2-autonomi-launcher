@@ -298,9 +298,11 @@ class MusicPlayer extends ChangeNotifier {
   final Map<String, List<LevelRef>> _levels = {};
   final Map<String, Future<Uint8List?>> _pictures = {};
 
-  // Перемешивание: история (для «предыдущего») и ещё не сыгранные.
+  // Перемешивание: история (для «предыдущего»), ещё не сыгранные и набор ключей,
+  // из которого собран текущий мешок (чтобы при снятии фильтра подмешать новые треки).
   final List<String> _history = [];
   List<String>? _bag;
+  Set<String>? _bagPool;
 
   bool get playing => _active && !paused;
 
@@ -701,6 +703,7 @@ class MusicPlayer extends ChangeNotifier {
       if (_history.length > 200) _history.removeAt(0);
     }
     current = t;
+    _bag?.remove(t.key);
     this.subtrack = subtrack;
     currentFormat = t.format;
     loopStart = null;
@@ -1621,6 +1624,7 @@ class MusicPlayer extends ChangeNotifier {
   void setShuffle(bool v) {
     shuffle = v;
     _bag = null;
+    _bagPool = null;
     _save();
     notifyListeners();
   }
@@ -1827,6 +1831,9 @@ class MusicPlayer extends ChangeNotifier {
 
   static bool _playable(MusicTrack t) => t.format.playable;
 
+  @visibleForTesting
+  MusicTrack? pickNext({bool auto = false}) => _pick(1, auto: auto);
+
   /// Следующий трек ([dir] = 1) или предыдущий (-1). [auto] — трек доиграл
   /// сам: без повтора список на последнем треке заканчивается (null).
   MusicTrack? _pick(int dir, {required bool auto}) {
@@ -1843,10 +1850,22 @@ class MusicPlayer extends ChangeNotifier {
         }
         return null;
       }
+      final pool = _bagPool;
       final bag = (_bag ?? const <String>[]).where(byKey.containsKey).toList();
+      var addedNew = false;
+      if (pool != null) {
+        for (final k in byKey.keys) {
+          if (k != current?.key && !pool.contains(k)) {
+            bag.add(k);
+            addedNew = true;
+          }
+        }
+        if (addedNew) bag.shuffle(math.Random());
+      }
+      _bagPool = Set.of(byKey.keys);
       if (bag.isEmpty) {
         // Все сыграны: «до конца списка» — тишина, иначе новый круг.
-        if (auto && repeat == PlayerRepeat.once && _bag != null) return null;
+        if (auto && repeat == PlayerRepeat.once && _bag != null && !addedNew) return null;
         bag.addAll(byKey.keys.where((k) => k != current?.key));
         bag.shuffle(math.Random());
         if (bag.isEmpty) return current;

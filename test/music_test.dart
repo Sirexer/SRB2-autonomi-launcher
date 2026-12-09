@@ -896,4 +896,59 @@ void main() {
     }
     expect(deleted, isTrue);
   });
+
+  test('shuffle mixes newly visible tracks after clearing a format filter', () {
+    const m1 = MusicTrack(file: 'a.pk3', entry: 'm1', lump: 'M1', format: MusicFormat.midi);
+    const m2 = MusicTrack(file: 'a.pk3', entry: 'm2', lump: 'M2', format: MusicFormat.midi);
+    const m3 = MusicTrack(file: 'a.pk3', entry: 'm3', lump: 'M3', format: MusicFormat.midi);
+    const o1 = MusicTrack(file: 'a.pk3', entry: 'o1', lump: 'O1', format: MusicFormat.ogg);
+    const o2 = MusicTrack(file: 'a.pk3', entry: 'o2', lump: 'O2', format: MusicFormat.ogg);
+    const o3 = MusicTrack(file: 'a.pk3', entry: 'o3', lump: 'O3', format: MusicFormat.ogg);
+
+    final player = MusicPlayer();
+    player.shuffle = true;
+    player.tracks = [m1, m2, m3, o1, o2, o3];
+
+    // 1. Сначала включён фильтр только на MIDI: мешок содержит лишь MIDI.
+    player.playlist = [m1, m2, m3];
+    player.current = m1;
+    final secondMidi = player.pickNext()!;
+    expect(secondMidi.format, MusicFormat.midi);
+    player.current = secondMidi;
+
+    // 2. Сняли фильтр и выбрали OGG-трек: оставшиеся OGG должны попасть в текущий круг.
+    player.playlist = [m1, m2, m3, o1, o2, o3];
+    player.current = o1;
+    final picked = <MusicTrack>[];
+    for (var i = 0; i < 3; i++) {
+      final t = player.pickNext()!;
+      picked.add(t);
+      player.current = t;
+    }
+    expect(picked.where((t) => t.format == MusicFormat.ogg).map((t) => t.key), unorderedEquals([o2.key, o3.key]));
+
+    // 3. В режиме «до конца списка» после опустошения мешка снятие фильтра играет новые треки, а не останавливается.
+    final player2 = MusicPlayer()
+      ..shuffle = true
+      ..repeat = PlayerRepeat.once
+      ..playlist = [m1, m2]
+      ..current = m1;
+    final onlyNext = player2.pickNext(auto: true)!;
+    expect(onlyNext.key, m2.key);
+    player2.current = onlyNext;
+
+    player2.playlist = [m1, m2, o1, o2];
+    final afterUnfilter = player2.pickNext(auto: true);
+    expect(afterUnfilter, isNotNull);
+    expect(afterUnfilter!.format, MusicFormat.ogg);
+    player2.current = afterUnfilter;
+    final secondOgg = player2.pickNext(auto: true);
+    expect(secondOgg, isNotNull);
+    expect(secondOgg!.format, MusicFormat.ogg);
+    player2.current = secondOgg;
+    expect(player2.pickNext(auto: true), isNull);
+
+    player.dispose();
+    player2.dispose();
+  });
 }
