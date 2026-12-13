@@ -54,8 +54,6 @@ class LinkLaunchScreen extends StatefulWidget {
 }
 
 class _LinkLaunchScreenState extends State<LinkLaunchScreen> {
-  static const _linkChannel = MethodChannel('srb2al/links');
-
   late final AppLifecycleListener _lifecycle;
   final _dl = ServerDownloads.instance;
 
@@ -90,19 +88,19 @@ class _LinkLaunchScreenState extends State<LinkLaunchScreen> {
       },
     );
     _dl.addListener(_onDownloadChanged);
-    _linkChannel.setMethodCallHandler((call) async {
-      if (call.method == 'onLink' && call.arguments is String) {
-        if (_phase == _LinkPhase.confirm || _phase == _LinkPhase.enableGame || _phase == _LinkPhase.error) {
-          unawaited(_processLink(call.arguments as String));
-        }
-      }
-    });
+    ServerLinkChannel.addListener(_onIncomingLink);
     unawaited(_processLink(widget.initialLink));
+  }
+
+  void _onIncomingLink(String raw) {
+    if (_phase == _LinkPhase.confirm || _phase == _LinkPhase.enableGame || _phase == _LinkPhase.error) {
+      unawaited(_processLink(raw));
+    }
   }
 
   @override
   void dispose() {
-    _linkChannel.setMethodCallHandler(null);
+    ServerLinkChannel.removeListener(_onIncomingLink);
     _dl.removeListener(_onDownloadChanged);
     _lifecycle.dispose();
     _store?.dispose();

@@ -342,7 +342,6 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
   /// Вкладка Replays (экспериментальная, SRB2 2.2) включена.
   bool _replaysEnabled = false;
 
-  static const _linkChannel = MethodChannel('srb2al/links');
   bool _askBeforeLinkJoin = true;
   bool _dataLoaded = false;
   bool _handlingLink = false;
@@ -703,11 +702,7 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
       },
     );
     _loadSavedData();
-    _linkChannel.setMethodCallHandler((call) async {
-      if (call.method == 'onLink' && call.arguments is String) {
-        _handleServerLink(call.arguments as String);
-      }
-    });
+    ServerLinkChannel.addListener(_onIncomingLink);
     _player.addListener(_syncDiscordPresence);
     _player.positionListenable.addListener(_onPlayerPositionRpc);
     HardwareKeyboard.instance.addHandler(_onMediaKey);
@@ -725,9 +720,11 @@ class _MainLauncherScreenState extends State<MainLauncherScreen> {
     });
   }
 
+  void _onIncomingLink(String raw) => unawaited(_handleServerLink(raw));
+
   @override
   void dispose() {
-    _linkChannel.setMethodCallHandler(null);
+    ServerLinkChannel.removeListener(_onIncomingLink);
     _player.removeListener(_syncDiscordPresence);
     _player.positionListenable.removeListener(_onPlayerPositionRpc);
     _replayWatchTimer?.cancel();

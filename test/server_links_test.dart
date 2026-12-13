@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
@@ -573,5 +574,86 @@ void main() {
 
       expect(calls, [null, SettingsSection.game]);
     });
+
+    testWidgets('links still reach the full launcher after switching from compact mode', (tester) async {
+      SharedPreferences.setMockInitialValues({ServerLink.askPrefKey: true});
+      ServerLinkChannel.resetForTest();
+      addTearDown(ServerLinkChannel.resetForTest);
+      final received = <String>[];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: _SwapHost(
+            compact: (swap) => LinkLaunchScreen(
+              initialLink: 'srb2al://join/srb2/127.0.0.1:5029',
+              queryServer: (_, _) async => fakeRes,
+              onOpenFullLauncher: ({settingsSection}) async => swap(),
+              exitApp: () async {},
+            ),
+            full: () => _LinkListener(onLink: received.add),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      await tester.tap(find.text('Open launcher'));
+      await tester.pump();
+      expect(find.byType(_LinkListener), findsOneWidget);
+
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      await messenger.handlePlatformMessage(
+        ServerLinkChannel.channelName,
+        const StandardMethodCodec().encodeMethodCall(const MethodCall('onLink', 'srb2al://join/srb2/127.0.0.1:5030')),
+        (_) {},
+      );
+      await tester.pump();
+
+      expect(received, ['srb2al://join/srb2/127.0.0.1:5030']);
+    });
   });
+}
+
+class _SwapHost extends StatefulWidget {
+  final Widget Function(VoidCallback swap) compact;
+  final Widget Function() full;
+  const _SwapHost({required this.compact, required this.full});
+
+  @override
+  State<_SwapHost> createState() => _SwapHostState();
+}
+
+class _SwapHostState extends State<_SwapHost> {
+  bool _full = false;
+
+  @override
+  Widget build(BuildContext context) =>
+      _full ? widget.full() : widget.compact(() => setState(() => _full = true));
+}
+
+class _LinkListener extends StatefulWidget {
+  final ValueChanged<String> onLink;
+  const _LinkListener({required this.onLink});
+
+  @override
+  State<_LinkListener> createState() => _LinkListenerState();
+}
+
+class _LinkListenerState extends State<_LinkListener> {
+  void _on(String raw) => widget.onLink(raw);
+
+  @override
+  void initState() {
+    super.initState();
+    ServerLinkChannel.addListener(_on);
+  }
+
+  @override
+  void dispose() {
+    ServerLinkChannel.removeListener(_on);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => const SizedBox.shrink();
 }

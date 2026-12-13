@@ -3,10 +3,48 @@ import 'dart:io';
 
 import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
 import '../models/srb2_server.dart';
 import 'servers_store.dart';
+
+/// Канал `srb2al/links`: нативная часть присылает `onLink` со ссылкой, когда
+/// запущен второй экземпляр. Обработчик у канала один, а слушателей может быть
+/// несколько (экран входа по ссылке и главное окно). Поэтому смена экранов
+/// не должна затирать чужой обработчик: слушатели добавляются и убираются
+/// по одному.
+class ServerLinkChannel {
+  ServerLinkChannel._();
+
+  static const channelName = 'srb2al/links';
+  static const _channel = MethodChannel(channelName);
+  static bool _bound = false;
+  static final List<ValueChanged<String>> _listeners = [];
+
+  static void addListener(ValueChanged<String> listener) {
+    if (!_bound) {
+      _bound = true;
+      _channel.setMethodCallHandler((call) async {
+        if (call.method != 'onLink' || call.arguments is! String) return;
+        final raw = call.arguments as String;
+        for (final l in List.of(_listeners)) {
+          l(raw);
+        }
+      });
+    }
+    if (!_listeners.contains(listener)) _listeners.add(listener);
+  }
+
+  static void removeListener(ValueChanged<String> listener) => _listeners.remove(listener);
+
+  @visibleForTesting
+  static void resetForTest() {
+    _listeners.clear();
+    if (_bound) _channel.setMethodCallHandler(null);
+    _bound = false;
+  }
+}
 
 /// Разобранная ссылка вида `srb2al://join/<game_id>/<host>[:<port>]`
 /// (или без `game_id`: `srb2al://join/<host>[:<port>]`).
